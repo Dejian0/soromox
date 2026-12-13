@@ -14,6 +14,9 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Added
 
+- GVS supports hollow elliptical links in JAX and Warp. Specify
+  `wall_thickness` or `inner_semiaxes`. Solid ellipses also support
+  effective shear areas ([PR #283](https://github.com/phi-lab-research/soromox/pull/283)).
 - Configuration-dependent GVS strain parameterizations (`SigmoidStrainParameterization`,
   `GaussianPulseStrainParameterization`, and `SumStrainParameterization`) with
   JAX mechanics and analytical derivatives, native Warp sampling and directional products, and native
@@ -21,6 +24,10 @@ Describe the delta from the last release, not intermediate development changes.
   `CoordinateImpedance` support material and coordinate-space forces.
 
 ### Changed
+
+- GVS prepares sectional stiffness and damping when you build or update
+  a model. Use `make_parameter_updater()` for repeated design changes
+  ([PR #283](https://github.com/phi-lab-research/soromox/pull/283)).
 
 ### Performance
 

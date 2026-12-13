@@ -60,7 +60,7 @@ robot = GVS.from_segments(
     max_dof=4,
 )
 q = jnp.zeros(robot.num_coordinates)
-base_transform = robot.forward_kinematics(q, s=robot.segment_end_positions[-1])
+tip_transform = robot.forward_kinematics(q, s=robot.segment_end_positions[-1])
 ```
 
 `GVS.from_segments(...)` creates typed `GVSParams` and `GVSStructure`
@@ -102,11 +102,16 @@ GVS prepares runtime arrays from the canonical segment parameters:
 - `dofs_per_segment`, `num_internal_dofs`, `num_padded_dofs`, `active_dof_map`
 - `B_joint`; cached `B_Xs`, `B_Z1`, `B_Z2` apply to fixed-basis models
 - `xi_ref_joint`, `xi_ref_Xs`, `xi_ref_Z1`, `xi_ref_Z2`
-- per-quadrature `mass_matrices`
+- `mass_matrices` at the integration points
+- `sectional_elastic` and `sectional_viscous` at the interior Gauss points
 - physical materials under `params.segments[i].link.material`, or constant generalized matrices for fixed-basis links
 - canonical `params.segments[i].joint.stiffness` and `.damping`
 
 ## Immutable updates
+
+Use `update_link_params` or `update_joint_params` to supply one value per
+segment, with matrices in active coordinates. To change a single segment,
+replace its entry in `robot.params.segments`.
 
 ```python
 segment_params = robot.params.segments[0]
@@ -114,10 +119,19 @@ replacement = segment_params.replace(
     link=segment_params.link.replace(density=1.05 * segment_params.link.density),
     joint=segment_params.joint.replace(damping=1.2 * segment_params.joint.damping),
 )
-robot = robot.with_params(robot.params.replace(
-    segments=(replacement, *robot.params.segments[1:]),
-))
+new_params = robot.params.replace(segments=(replacement, *robot.params.segments[1:]))
+updated = robot.with_params(new_params)
 ```
+
+`with_params` returns a new model and refreshes the quantities that depend
+on the design. When differentiating a rollout, call it inside the loss
+function before the time loop so gradients include the new geometry and
+material.
+
+For repeated updates with the same layout, create
+`update = robot.make_parameter_updater()` once and call `update(new_params)`
+for each design. The compiled updater skips numerical input checks.
+Use `robot.with_params(new_params)` to validate a design.
 
 ## Configuration-dependent strain and materials
 
@@ -147,12 +161,16 @@ segment = GVSSegment(
 )
 ```
 
-Update physical properties through `params.segments[i].link.material` and call
-`with_params(...)`. `SectionalLinearMaterial` accepts dense sectional stiffness
-and damping. Fixed-basis links can instead own constant generalized
-`stiffness` and `damping` matrices, which can be updated directly. Bulk
-`update_link_params(...)` and `update_joint_params(...)` take one value per
-segment; matrices use active coordinates without padding.
+GVS evaluates the material at the Gauss points when you build or update
+the robot. JAX and Warp reuse these values throughout a rollout. With a
+fixed basis, GVS can also precompute generalized stiffness and damping.
+For the sigmoid field above, the strain Jacobian changes with `q`, so GVS
+projects the stresses at each step.
+
+To change one link's material, replace `params.segments[i].link.material`
+and [update the model](#immutable-updates). Use `SectionalLinearMaterial`
+for coupled sectional stiffness and damping. Links with a fixed basis can
+also take explicit generalized `stiffness` and `damping` matrices.
 
 `CoordinateImpedance` is optional for an additional coordinate spring or damper,
 including a nonzero rest configuration or coupling across segments. Its forces
@@ -164,7 +182,7 @@ count it twice. See [coordinate forces](../../actuation/generalized-coordinate.m
 Built-in parameterizations and their sums support JAX and native Warp. JAX also
 supports custom `StrainParameterization` subclasses; Warp requires a native
 implementation. Configuration-dependent straight-span relative kinematics uses
-JAX. Fixed-basis execution caches its basis samples and material projections.
+JAX.
 
 Ordinary built-in dynamics uses analytical strain-motion formulas. JAX
 transformations use autodiff by default; enable `custom_jvp_mode(True)` before
