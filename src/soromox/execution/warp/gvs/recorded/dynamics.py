@@ -1,3 +1,4 @@
+# ruff: noqa: UP018
 """Warp-autodifferentiable GVS dynamics with preserved node histories.
 
 This optional path trades workspace and launches for a valid reverse pass.
@@ -6,7 +7,8 @@ so normal execution does not compile the allocating differentiation schedule.
 
 Dynamic loops use Warp's range replay, with nonlinear computations outside
 loop-carried temporaries. Cell and joint kernels call shared local-term functions.
-Every chain node owns distinct entries for the reverse traversal.
+The tip-to-base sweep stores a separate composite wrench at each node so
+backward replay can read both the child wrench and the local inertia action.
 Only model construction converts host arrays; evaluation launches Warp kernels.
 """
 
@@ -14,27 +16,36 @@ from __future__ import annotations
 
 import warp as wp
 
+from soromox.execution.warp.common.floating_base import (
+    _root_gravity,
+    _root_jacobian_column,
+    _root_motion,
+    _root_rotation,
+)
 from soromox.execution.warp.common.joints import JointTermsData, joint_terms_at
 from soromox.execution.warp.common.recorded import (
     make_recorded_kernel,
 )
-from soromox.execution.warp.common.rotations import _quaternion_rotation_matrix
 from soromox.execution.warp.common.se3 import (
     Vec6d,
 )
 from soromox.execution.warp.common.spatial import (
+    _column_vector,
+    _force_action,
+    _load_spatial_vector,
     _motion_action,
+    _store_spatial_vector,
     momentum_wrench,
-    transport_cell_bias,
-    transport_joint_bias,
+    transport_cell_motion,
+    transport_joint_motion,
 )
 from soromox.execution.warp.common.spatial_inertia import spatial_mass_action
+from soromox.execution.warp.gvs._dynamics import _projection_indices
 from soromox.execution.warp.gvs.cell import (
     GVSCellTermsData,
-    cell_adjoint_entry,
-    cell_tangent_column,
-    cell_velocity_terms,
-    evaluate_cell_kinematics,
+    _prepare_affine_cell,
+    _write_affine_cell_column,
+    cell_terms_at,
     parameterized_cell_column,
 )
 
@@ -48,8 +59,8 @@ class _NodeTerms:
         adjoint_dot: Stacked joint adjoint time derivatives; unused for cells.
         tangent: Relative tangent columns (items * 6, local coordinates).
         tangent_dot: Relative tangent-derivative action on velocity (items * 6, 1).
-        relative_velocity: Relative spatial velocities (items * 6, 1).
-        step_velocity: Cell step velocities (items * 6, 1); unused for joints.
+        relative_velocity: Joint velocity in the parent frame or cell step
+            velocity in the child frame (items * 6, 1).
         mapping: Global internal to local coordinate map, indexed by segment;
             negative entries indicate absent coordinates.
     """
@@ -59,7 +70,6 @@ class _NodeTerms:
     tangent: wp.array2d[wp.float64]
     mapping: wp.array2d[wp.int32]
     relative_velocity: wp.array2d[wp.float64]
-    step_velocity: wp.array2d[wp.float64]
     tangent_dot: wp.array2d[wp.float64]
 
 
@@ -87,44 +97,37 @@ def _transport_state(
     Returns:
         result (None): Writes row node of bias, vel and g using the preceding node.
     """
-    previous_bias, previous_velocity, previous_gravity = Vec6d(), Vec6d(), Vec6d()
-    relative_velocity, derivative, step_velocity = Vec6d(), Vec6d(), Vec6d()
-    for k in range(6):
-        previous_bias[k] = bias[node - 1, k]
-        previous_velocity[k] = vel[node - 1, k]
-        previous_gravity[k] = g[node - 1, k]
-        relative_velocity[k] = terms.relative_velocity[item * 6 + k, 0]
-        derivative[k] = terms.tangent_dot[item * 6 + k, 0]
-        if not joint:
-            step_velocity[k] = terms.step_velocity[item * 6 + k, 0]
-    next_velocity = _motion_action(
-        terms.adjoint, item * 6, previous_velocity + relative_velocity
-    )
-    next_bias = Vec6d()
+    base = item * 6
+    previous_bias = _load_spatial_vector(bias, node - 1)
+    previous_velocity = _load_spatial_vector(vel, node - 1)
+    previous_gravity = _load_spatial_vector(g, node - 1)
+    relative_velocity = _column_vector(terms.relative_velocity, base, 0)
+    derivative = _column_vector(terms.tangent_dot, base, 0)
+    next_velocity, next_bias = Vec6d(), Vec6d()
     if joint:
-        next_bias = transport_joint_bias(
+        next_velocity, next_bias = transport_joint_motion(
             terms.adjoint,
             terms.adjoint_dot,
-            item * 6,
-            previous_bias,
-            derivative,
+            base,
             previous_velocity,
+            previous_bias,
+            relative_velocity,
+            derivative,
         )
     else:
-        transported = _motion_action(terms.adjoint, item * 6, previous_velocity)
-        next_bias = transport_cell_bias(
+        next_velocity, next_bias = transport_cell_motion(
             terms.adjoint,
-            item * 6,
+            base,
+            previous_velocity,
             previous_bias,
             derivative,
-            step_velocity,
-            transported,
+            relative_velocity,
         )
-    next_gravity = _motion_action(terms.adjoint, item * 6, previous_gravity)
-    for row in range(6):
-        bias[node, row] = next_bias[row]
-        vel[node, row] = next_velocity[row]
-        g[node, row] = next_gravity[row]
+    _store_spatial_vector(bias, node, next_bias)
+    _store_spatial_vector(vel, node, next_velocity)
+    _store_spatial_vector(
+        g, node, _motion_action(terms.adjoint, base, previous_gravity)
+    )
 
 
 @wp.func
@@ -175,7 +178,7 @@ class _RecordedDynamicsData:
         q: Input configuration (1, Nq).
         v: Input generalized velocity (1, Nv).
         floating: Whether q/v include spatial floating-base coordinates/velocities.
-        points: Number of padded interior quadrature points per segment.
+        points: Number of padded mass points per segment, including any tip.
         root_gravity: Six-vector gravity in the world frame for floating bases,
             otherwise the fixed base frame.
         link_mapping: Padded segment-local to global internal-coordinate map.
@@ -194,9 +197,9 @@ class _RecordedDynamicsData:
         weighted_jac: Retained inertia actions on Jacobian columns (items, 6, Nv).
         bias_wrench: Retained velocity-bias wrenches (items, 6).
         gravity_wrench: Retained weighted gravity vectors (items, 6).
-        mass_parts: Writable per-inertia-item contributions (items, Nv, Nv).
-        coriolis_parts: Writable velocity-bias contributions (items, Nv).
-        gravity_parts: Writable generalized-gravity contributions (items, Nv).
+        composite_wrenches: Subtree wrenches in each node's parent frame
+            (nodes excluding the root, 6, Nv + 2). The final columns hold
+            the velocity bias and signed gravity wrenches.
         inertia: Output inertia matrix (1, Nv, Nv).
         coriolis: Output Coriolis-times-velocity (1, Nv).
         gravity_force: Output generalized gravity term (1, Nv).
@@ -220,9 +223,7 @@ class _RecordedDynamicsData:
     weighted_jac: wp.array3d[wp.float64]
     bias_wrench: wp.array2d[wp.float64]
     gravity_wrench: wp.array2d[wp.float64]
-    mass_parts: wp.array3d[wp.float64]
-    coriolis_parts: wp.array2d[wp.float64]
-    gravity_parts: wp.array2d[wp.float64]
+    composite_wrenches: wp.array3d[wp.float64]
     inertia: wp.array3d[wp.float64]
     coriolis: wp.array2d[wp.float64]
     gravity_force: wp.array2d[wp.float64]
@@ -277,7 +278,7 @@ def _gather(frame: _RecordedDynamicsData, index: int):
 
 @wp.func
 def recorded_joint_terms(frame: _RecordedDynamicsData, index: int):
-    """Evaluate and retain the shared joint kinematics for one segment.
+    """Evaluate the joint operators for one segment.
 
     Args:
         frame: One rod's input views, immutable model data and retained output
@@ -288,35 +289,19 @@ def recorded_joint_terms(frame: _RecordedDynamicsData, index: int):
         result (None): Writes joint adjoint, adjoint derivative, local tangent and velocity
             terms.
     """
-    data = frame.joint
-    joint_terms_at(
-        index,
-        data.q,
-        data.qd,
-        data.basis,
-        data.reference,
-        data.local_to_global,
-        data.adjoint,
-        data.adjoint_dot,
-        data.tangent_local,
-        data.tangent_dot_qd,
-        data.joint_velocity,
-    )
+    joint_terms_at(frame.joint, index)
 
 
 @wp.func
 def recorded_cell_terms(frame: _RecordedDynamicsData, index: int):
-    """Evaluate complete spatial columns for one retained Magnus cell.
+    """Distribute columns over CUDA threads or evaluate a nonlinear cell column.
 
     Args:
-        frame: One rod's input views, immutable model data and retained output
-            workspace.
-        index: Flattened (cell, column) index; each cell has max(6, local
-            coordinates) columns.
+        frame: Inputs and retained intermediate arrays for one rod.
+        index: Flattened cell and operator column index.
 
     Returns:
-        result (None): Writes cell adjoint and tangent columns; column zero also writes
-            velocity terms.
+        None. Stores the selected column and its associated motion terms.
     """
     data = frame.cell
     columns = wp.max(6, data.q_link.shape[1])
@@ -324,47 +309,26 @@ def recorded_cell_terms(frame: _RecordedDynamicsData, index: int):
     if data.strain.kinds.shape[0] > 0:
         parameterized_cell_column(data, item, column)
     else:
-        segment = item // data.num_cells[0]
-        state = evaluate_cell_kinematics(
-            data.q_link,
-            data.qd_link,
-            data.basis_z1,
-            data.basis_z2,
-            data.basis_rows,
-            data.reference_z1,
-            data.reference_z2,
-            data.segment_lengths,
-            data.cell_widths,
-            data.order_zero,
-            item,
-            segment,
-            segment,
-        )
-        if column < 6:
-            # Warp reserves the name 'adjoint' in generated reverse code.
-            adjoint_array = data.adjoint
-            for row in range(6):
-                adjoint_array[item * 6 + row, column] = cell_adjoint_entry(
-                    state, row, column
-                )
-        if column < data.q_link.shape[1]:
-            tangent = cell_tangent_column(
-                state,
-                data.basis_z1,
-                data.basis_z2,
-                data.basis_rows,
-                item,
-                segment,
-                column,
-            )
-            for row in range(6):
-                data.tangent_local[item * 6 + row, column] = tangent[row]
-        if column == 0:
-            link, step, derivative = cell_velocity_terms(state)
-            for row in range(6):
-                data.link_velocity[item * 6 + row, 0] = link[row]
-                data.step_velocity[item * 6 + row, 0] = step[row]
-                data.tangent_velocity_dot[item * 6 + row, 0] = derivative[row]
+        cell, segment, state = _prepare_affine_cell(data, item)
+        _write_affine_cell_column(data, item, column, cell, segment, state)
+
+
+@wp.func(module="unique")
+def _cpu_cell_terms(frame: _RecordedDynamicsData, index: int):
+    """Reuse the fixed basis operators across all columns on CPU.
+
+    Args:
+        frame: Inputs and retained intermediate arrays for one rod.
+        index: Cell index for affine strain or flattened cell and column index for
+            nonlinear strain.
+
+    Returns:
+        None. Writes one affine cell or one nonlinear operator column.
+    """
+    if frame.cell.strain.kinds.shape[0] > 0:
+        recorded_cell_terms(frame, index)
+    else:
+        cell_terms_at(frame.cell, index, 0, 1)
 
 
 @wp.func
@@ -380,35 +344,24 @@ def _root(frame: _RecordedDynamicsData, index: int):
             world-frame velocities and gravity and include the rotating-frame bias.
     """
     rotation = wp.mat33d()
-    omega = wp.vec3d()
-    linear = wp.vec3d()
-    angular_gravity = wp.vec3d(
-        frame.root_gravity[0], frame.root_gravity[1], frame.root_gravity[2]
-    )
-    linear_gravity = wp.vec3d(
-        frame.root_gravity[3], frame.root_gravity[4], frame.root_gravity[5]
-    )
+    velocity = Vec6d()
+    bias = Vec6d()
+    gravity = Vec6d()
     if frame.floating:
-        rotation = wp.transpose(_quaternion_rotation_matrix(frame.q, 0))
-        omega = rotation * wp.vec3d(frame.v[0, 0], frame.v[0, 1], frame.v[0, 2])
-        linear = rotation * wp.vec3d(frame.v[0, 3], frame.v[0, 4], frame.v[0, 5])
-        angular_gravity = rotation * angular_gravity
-        linear_gravity = rotation * linear_gravity
-    bias = -wp.cross(omega, linear)
+        rotation = _root_rotation(frame.q, 0)
+        velocity, bias = _root_motion(rotation, frame.v, 0)
+        gravity = _root_gravity(rotation, frame.root_gravity)
+    else:
+        for row in range(6):
+            gravity[row] = frame.root_gravity[row]
+    for column in range(frame.v.shape[1]):
+        values = _root_jacobian_column(rotation, column)
+        for row in range(6):
+            frame.jac[0, row, column] = values[row]
     for row in range(6):
-        for col in range(frame.v.shape[1]):
-            entry = wp.float64(0.0)
-            if frame.floating and col < 6 and row // 3 == col // 3:
-                entry = rotation[row % 3, col % 3]
-            frame.jac[0, row, col] = entry
-        if row < 3:
-            frame.velocity[0, row] = omega[row]
-            frame.gravity[0, row] = angular_gravity[row]
-            frame.bias[0, row] = wp.float64(0.0)
-        else:
-            frame.velocity[0, row] = linear[row - 3]
-            frame.gravity[0, row] = linear_gravity[row - 3]
-            frame.bias[0, row] = bias[row - 3]
+        frame.velocity[0, row] = velocity[row]
+        frame.gravity[0, row] = gravity[row]
+        frame.bias[0, row] = bias[row]
 
 
 @wp.func
@@ -519,64 +472,125 @@ def _mass_action(frame: _RecordedDynamicsData, index: int):
 
 
 @wp.func
-def _project(frame: _RecordedDynamicsData, index: int):
-    """Project retained spatial inertia actions onto generalized coordinates.
+def _local_wrench(frame: _RecordedDynamicsData, item: int, column: int) -> Vec6d:
+    """Load one local inertia action, bias wrench or signed gravity wrench.
 
     Args:
-        frame: One rod's node Jacobians, weighted columns and retained outputs.
-        index: Flattened (inertia item, velocity row, velocity column) index.
+        frame: Retained dynamics data for one rod.
+        item: Mass point index across all segments.
+        column: Velocity column or one of the final two force columns.
 
     Returns:
-        result (None): Writes mass_parts; column zero also writes coriolis_parts
-            and gravity_parts using the shared body wrenches.
+        Wrench expressed in the mass point's body frame.
     """
     n = frame.v.shape[1]
-    item, i, j = index // (n * n), (index // n) % n, index % n
-    node = (
-        (item // frame.points) * (frame.cell.num_cells[0] + 1) + item % frame.points + 2
-    )
-    mass = wp.float64(0.0)
-    c = wp.float64(0.0)
-    grav = wp.float64(0.0)
-    for r in range(6):
-        column = frame.jac[node, r, i]
-        mass += column * frame.weighted_jac[item, r, j]
-        if j == 0:
-            c += column * frame.bias_wrench[item, r]
-            grav -= column * frame.gravity_wrench[item, r]
-    frame.mass_parts[item, i, j] = mass
-    if j == 0:
-        frame.coriolis_parts[item, i] = c
-        frame.gravity_parts[item, i] = grav
+    wrench = Vec6d()
+    for k in range(6):
+        if column < n:
+            wrench[k] = frame.weighted_jac[item, k, column]
+        elif column == n:
+            wrench[k] = frame.bias_wrench[item, k]
+        else:
+            wrench[k] = -frame.gravity_wrench[item, k]
+    return wrench
 
 
 @wp.func
-def _reduce(frame: _RecordedDynamicsData, index: int):
-    """Sum retained inertia contributions into the final dynamics terms.
+def _accumulate_wrenches(frame: _RecordedDynamicsData, column: int):
+    """Sweep one column from the tip to the base, retaining every node.
 
     Args:
-        frame: One rod's input views, immutable model data and retained output
-            workspace.
-        index: Flattened (velocity row, velocity column) index.
+        frame: Local inertia actions, node transforms and retained wrench history.
+        column: Velocity column or one of the final two force columns.
 
     Returns:
-        result (None): Writes inertia; column zero also writes coriolis and gravity_force.
+        None. Each node writes its composite wrench in its parent frame.
     """
-    m, c, g = frame.mass_parts, frame.coriolis_parts, frame.gravity_parts
-    inertia, coriolis, gravity = frame.inertia, frame.coriolis, frame.gravity_force
-    i, j = index // frame.v.shape[1], index % frame.v.shape[1]
-    total = wp.float64(0.0)
-    ct = wp.float64(0.0)
-    gt = wp.float64(0.0)
-    for point in range(m.shape[0]):
-        total += m[point, i, j]
-        if j == 0:
-            ct += c[point, i]
-            gt += g[point, i]
-    inertia[0, i, j] = total
-    if j == 0:
-        coriolis[0, i] = ct
-        gravity[0, i] = gt
+    cells = frame.cell.num_cells[0]
+    history = frame.composite_wrenches
+    nodes = history.shape[0]
+    # Read the child from its own slot. Warp replays this loop during backward.
+    for reverse in range(nodes):
+        node = nodes - 1 - reverse
+        segment = node // (cells + 1)
+        cell = node % (cells + 1) - 1
+        wrench = Vec6d()
+        if reverse > 0:
+            for k in range(6):
+                wrench[k] = history[node + 1, k, column]
+        if cell >= 0 and cell < frame.points:
+            wrench += _local_wrench(frame, segment * frame.points + cell, column)
+        parent = Vec6d()
+        if cell < 0:
+            parent = _force_action(frame.joint.adjoint, segment * 6, wrench)
+        else:
+            parent = _force_action(
+                frame.cell.adjoint, (segment * cells + cell) * 6, wrench
+            )
+        for k in range(6):
+            history[node, k, column] = parent[k]
+
+
+@wp.func
+def _project(frame: _RecordedDynamicsData, index: int):
+    """Project composite wrenches onto the root, joint and cell tangents.
+
+    Args:
+        frame: One rod's retained wrenches, tangent maps and outputs.
+        index: Flat index of a mass entry or generalized force component.
+
+    Returns:
+        None. Writes one output and its symmetric counterpart where applicable.
+    """
+    n = frame.v.shape[1]
+    # Full sectional and tip inertias have independently differentiable entries.
+    # Mirroring their outputs would lose derivatives off the diagonal.
+    full = frame.masses.shape[1] == 36
+    row = int(0)
+    column = int(0)
+    if full:
+        row, column = index % n, index // n
+    else:
+        row, column = _projection_indices(n, index)
+    offset = 6 if frame.floating else 0
+    cells = frame.cell.num_cells[0]
+    history = frame.composite_wrenches
+    value = wp.float64(0.0)
+    if row < offset:
+        for k in range(6):
+            value += frame.jac[0, k, row] * history[0, k, column]
+    else:
+        internal = row - offset
+        for segment in range(frame.link_mapping.shape[0]):
+            first = segment * (cells + 1)
+            joint = frame.joint_nodes.mapping[segment, internal]
+            if joint >= 0:
+                for k in range(6):
+                    value += (
+                        frame.joint.tangent_local[segment * 6 + k, joint]
+                        * history[first, k, column]
+                    )
+            local = frame.cell_nodes.mapping[segment, internal]
+            if local >= 0:
+                for reverse in range(cells):
+                    cell = cells - reverse - 1
+                    for k in range(6):
+                        value += (
+                            frame.cell.tangent_local[
+                                (segment * cells + cell) * 6 + k, local
+                            ]
+                            * history[first + 1 + cell, k, column]
+                        )
+    # Keep these stores here. Replaying a separate writer during backward
+    # can overwrite the primal outputs with the replayed loop accumulator.
+    if column < n:
+        frame.inertia[0, row, column] = value
+        if row != column and not full:
+            frame.inertia[0, column, row] = value
+    elif column == n:
+        frame.coriolis[0, row] = value
+    else:
+        frame.gravity_force[0, row] = value
 
 
 _STAGES = (
@@ -588,9 +602,15 @@ _STAGES = (
     _transport_chain,
     _transport_motion,
     _mass_action,
+    _accumulate_wrenches,
     _project,
-    _reduce,
 )
 _KERNELS = tuple(
     make_recorded_kernel(function, _RecordedDynamicsData) for function in _STAGES
+)
+_CPU_KERNELS = tuple(
+    make_recorded_kernel(_cpu_cell_terms, _RecordedDynamicsData)
+    if stage is recorded_cell_terms
+    else kernel
+    for stage, kernel in zip(_STAGES, _KERNELS, strict=True)
 )

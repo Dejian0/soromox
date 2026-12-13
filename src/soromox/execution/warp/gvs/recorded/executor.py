@@ -16,6 +16,7 @@ from soromox.execution.warp.gvs.strain_parameterization import native_strain_dat
 
 from .actuation import _KERNELS as _ACTUATION_KERNELS
 from .actuation import _RecordedThreadlikeData
+from .dynamics import _CPU_KERNELS as _CPU_DYNAMICS_KERNELS
 from .dynamics import _KERNELS as _DYNAMICS_KERNELS
 from .dynamics import _NodeTerms, _RecordedDynamicsData
 
@@ -78,6 +79,10 @@ class DifferentiableGVSDynamics:
             self.arrays[name] = wp.array(value, dtype=dtype, device=self.device)
         mass = np.asarray(operands.weighted_inertias)
         self.points = mass.shape[1]
+        # Full spatial inertia requires both triangles for parameter gradients.
+        n = self.velocities
+        mass_entries = n * n if mass.shape[-1] == 36 else n * (n + 1) // 2
+        self.projection_count = mass_entries + 2 * n
         self.masses = wp.array(
             mass.reshape((-1, mass.shape[-1])), dtype=wp.float64, device=self.device
         )
@@ -90,6 +95,12 @@ class DifferentiableGVSDynamics:
 
         self.strain = native_strain_data(
             operands.strain_parameterization, device=self.device, requires_grad=True
+        )
+        # On CPU one thread can reuse the fixed basis operators across all columns.
+        self.cell_lanes = (
+            1
+            if self.device.is_cpu and operands.strain_parameterization is None
+            else max(6, self.local)
         )
         self.cell_count = wp.array([self.cells], dtype=wp.int32, device=self.device)
         self.order_zero = wp.zeros(1, dtype=wp.int32, device=self.device)
@@ -121,9 +132,7 @@ class DifferentiableGVSDynamics:
             "weighted_jac": (self.masses.shape[0], 6, self.velocities),
             "bias_wrench": (self.masses.shape[0], 6),
             "gravity_wrench": (self.masses.shape[0], 6),
-            "mass_parts": (self.masses.shape[0], self.velocities, self.velocities),
-            "coriolis_parts": (self.masses.shape[0], self.velocities),
-            "gravity_parts": (self.masses.shape[0], self.velocities),
+            "composite_wrenches": (nodes - 1, 6, self.velocities + 2),
         }
         if self.floating:
             self.shapes.update(qi=(1, self.internal), vi=(1, self.internal))
@@ -213,16 +222,13 @@ class DifferentiableGVSDynamics:
                 local.tangent_local,
                 mapping,
             )
-            terms.adjoint_dot, terms.step_velocity = (
-                joint.adjoint_dot,
-                cell.step_velocity,
-            )
+            terms.adjoint_dot = joint.adjoint_dot
         joint_nodes.relative_velocity, joint_nodes.tangent_dot = (
             joint.joint_velocity,
             joint.tangent_dot_qd,
         )
         cell_nodes.relative_velocity, cell_nodes.tangent_dot = (
-            cell.link_velocity,
+            cell.step_velocity,
             cell.tangent_velocity_dot,
         )
         data.joint_nodes, data.cell_nodes = joint_nodes, cell_nodes
@@ -237,9 +243,7 @@ class DifferentiableGVSDynamics:
             "weighted_jac",
             "bias_wrench",
             "gravity_wrench",
-            "mass_parts",
-            "coriolis_parts",
-            "gravity_parts",
+            "composite_wrenches",
         ):
             setattr(data, name, buffers[name])
         return data
@@ -249,16 +253,18 @@ class DifferentiableGVSDynamicsBatch:
     """Record heterogeneous rods together, with shared or independent physical parameters.
 
     Construct from single-model evaluators outside the Tape. Inputs and returned
-    triples contain one array view per rod; shapes and base types may differ.
+    triples contain one native array view per rod by default; shapes and base types may differ.
     Every call owns one packed workspace, preserving all nodes until backward.
     """
 
-    def __init__(self, evaluators):
+    def __init__(self, evaluators, *, retain_kinematics=False):
         """Cache a packed schedule for heterogeneous dynamics evaluators.
 
         Args:
             evaluators (Sequence[DifferentiableGVSDynamics]): Nonempty sequence of single-rod evaluators on one Warp device;
                 sizes and base types may differ.
+            retain_kinematics (bool): Return node Jacobians and inverse adjoints
+                for evaluating poses and Jacobians at material points.
 
         Returns:
             result (None): Stores evaluator order, per-stage work maps and total workspace size.
@@ -277,19 +283,19 @@ class DifferentiableGVSDynamicsBatch:
                 e.internal if e.floating else 0,
                 e.segments * e.local,
                 e.segments,
-                e.segments * e.cells * max(6, e.local),
+                e.segments * e.cells * e.cell_lanes,
                 1,
                 e.velocities,
                 1,
                 e.masses.shape[0] * e.velocities,
-                e.masses.shape[0] * e.velocities**2,
-                e.velocities**2,
+                e.velocities + 2,
+                e.projection_count,
             )
             for e in self.evaluators
         ]
         self.schedule = RecordedSchedule(
             _RecordedDynamicsData,
-            _DYNAMICS_KERNELS,
+            _CPU_DYNAMICS_KERNELS if self.device.is_cpu else _DYNAMICS_KERNELS,
             counts,
             [e.shapes.values() for e in self.evaluators],
             device=self.device,
@@ -321,11 +327,12 @@ class DifferentiableGVSDynamicsBatch:
                 **dict(zip(self.parameter_names, physical, strict=True)),
             }
             frames.append(e._frame(q, v, operands, arena))
-        self.layout = RecordedLayout(
-            frames, inputs, arena, ("inertia", "coriolis", "gravity_force")
-        )
+        outputs = ("inertia", "coriolis", "gravity_force")
+        if retain_kinematics:
+            outputs += ("jac", "joint.adjoint", "cell.adjoint")
+        self.layout = RecordedLayout(frames, inputs, arena, outputs)
 
-    def evaluate(self, q, v, *, parameters=None):
+    def evaluate(self, q, v, *, parameters=None, output_references=False):
         """Evaluate heterogeneous rods in shared recorded launches.
 
         Args:
@@ -333,11 +340,16 @@ class DifferentiableGVSDynamicsBatch:
             v (Sequence[wp.array]): Sequence of one-row velocity arrays, in evaluator order.
             parameters (Sequence[PreparedGVSParameters | None] | None): Sequence of prepared operand bundles or None entries; None
                 for the sequence uses all authored operands.
+            output_references (bool): Return buffer references for the next packed stage.
+                The default returns Warp arrays.
 
         Returns:
             result (list[tuple[wp.array, wp.array, wp.array]]): List of (M, C @ v, g) tuples in
                 evaluator order. Each tuple has that rod's velocity dimensions and owns
-                views into this call's retained workspace.
+                views into this call's workspace. With retain_kinematics,
+                each tuple additionally contains node body Jacobians, joint inverse
+                adjoints, and cell inverse adjoints. With output_references, entries are
+                bindings. Call array() to access a Warp array for inspection or seeding.
 
         Raises:
             ValueError: If sequence lengths or any rod's input shape, precision or
@@ -346,13 +358,11 @@ class DifferentiableGVSDynamicsBatch:
         parameters = [None] * len(self.evaluators) if parameters is None else parameters
         inputs = []
         for qi, vi, p, defaults in zip(q, v, parameters, self.defaults, strict=True):
-            physical = (
-                defaults
-                if p is None
-                else tuple(getattr(p, name) for name in self.parameter_names)
-            )
+            physical = defaults if p is None else p.bindings(self.parameter_names)
             inputs.extend((qi, vi, *physical))
-        descriptors, outputs = self.layout.bind(inputs)
+        descriptors, outputs = self.layout.bind(
+            inputs, output_references=output_references
+        )
         self.schedule.launch_descriptors(descriptors)
         return outputs
 
@@ -572,11 +582,7 @@ class DifferentiableGVSThreadlikeBatch:
         parameters = [None] * len(self.evaluators) if parameters is None else parameters
         inputs = []
         for qi, ui, p, defaults in zip(q, u, parameters, self.defaults, strict=True):
-            physical = (
-                defaults
-                if p is None
-                else tuple(getattr(p, name) for name in self.parameter_names)
-            )
+            physical = defaults if p is None else p.bindings(self.parameter_names)
             inputs.extend((qi, ui, *physical))
         descriptors, outputs = self.layout.bind(inputs)
         self.schedule.launch_descriptors(descriptors)
