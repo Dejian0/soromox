@@ -10,6 +10,12 @@ import jax.numpy as jnp
 from jax import Array
 
 from soromox.execution.types import GVSStrainOperands
+from soromox.execution.warp.config import gvs_block_dim
+from soromox.execution.warp.rod.operands import (
+    FloatingRodOperands,
+    RodKinematicsOperands,
+    RodOperands,
+)
 
 
 class GVSOperandSource(Protocol):
@@ -69,7 +75,7 @@ class GVSOperandSource(Protocol):
     tangent_eps: float
 
 
-class GVSOperands(eqx.Module):
+class GVSOperands(RodOperands):
     """Minimal shape-generic data passed to the GVS Warp executor.
 
     Static fields determine launch and output shapes and therefore participate
@@ -85,51 +91,30 @@ class GVSOperands(eqx.Module):
 
     Attributes:
         num_segments: Number of serial joint-link segments.
+        num_cells: Integration cells per padded segment.
         num_dofs: Number of active generalized coordinates.
         max_dof: Padded local coordinate width shared by joints and links.
-        num_cells: Integration cells per padded segment.
         block_dim: Cooperative lanes used by the persistent chain launch.
-        joint_basis: Flattened joint basis matrices.
-        joint_reference: Reference joint strains.
+        segment_lengths: Physical length of every segment.
+        cell_widths: Width of every padded integration cell.
         joint_local_to_global: Padded joint-local to active-coordinate map.
         joint_global_to_local: Active-coordinate to joint-local map.
         link_local_to_global: Padded link-local to active-coordinate map.
         link_global_to_local: Active-coordinate to link-local map.
         active_dofs_per_segment: Cumulative active coordinate count after each
             segment.
+        joint_basis: Flattened joint basis matrices.
+        joint_reference: Reference joint strains.
+        link_basis_rows: Spatial row occupied by every sparse basis column.
         link_basis_z1_values: Sparse link basis values at first Magnus nodes.
         link_basis_z2_values: Sparse link basis values at second Magnus nodes.
-        link_basis_rows: Spatial row occupied by every sparse basis column.
         link_reference_z1: Reference strains at first Magnus nodes.
         link_reference_z2: Reference strains at second Magnus nodes.
-        segment_lengths: Physical length of every segment.
-        cell_widths: Width of every padded integration cell.
         weighted_inertias: Weighted diagonal inertia, or row-major full
             matrices with an additional unit-weight link-tip slot.
         gravity_base: Spatial gravity acceleration expressed in the base frame.
+        strain_parameterization: Native GVS strain operands or None for a fixed basis.
     """
-
-    num_segments: int = eqx.field(static=True)
-    num_dofs: int = eqx.field(static=True)
-    max_dof: int = eqx.field(static=True)
-    num_cells: int = eqx.field(static=True)
-    block_dim: int = eqx.field(static=True)
-    joint_basis: Array
-    joint_reference: Array
-    joint_local_to_global: Array
-    joint_global_to_local: Array
-    link_local_to_global: Array
-    link_global_to_local: Array
-    active_dofs_per_segment: Array
-    link_basis_z1_values: Array
-    link_basis_z2_values: Array
-    link_basis_rows: Array
-    link_reference_z1: Array
-    link_reference_z2: Array
-    segment_lengths: Array
-    cell_widths: Array
-    weighted_inertias: Array
-    gravity_base: Array
 
     strain_parameterization: GVSStrainOperands | None = None
 
@@ -149,34 +134,34 @@ class GVSOperands(eqx.Module):
         if model.floating_base:
             raise ValueError("Fixed GVS Warp operands require a fixed-base model.")
         return cls(
-            strain_parameterization=None
-            if model._uses_fixed_strain_basis
-            else GVSStrainOperands.from_model(model),
             num_segments=model.num_segments,
+            num_cells=model.max_num_integration_points - 1,
             num_dofs=model.num_internal_dofs,
             max_dof=model.max_dof,
-            num_cells=model.max_num_integration_points - 1,
             block_dim=block_dim,
-            joint_basis=model.B_joint,
-            joint_reference=model.xi_ref_joint,
+            segment_lengths=model.segment_lengths,
+            cell_widths=model.cell_widths,
             joint_local_to_global=model.joint_local_to_global,
             joint_global_to_local=model.joint_global_to_local,
             link_local_to_global=model.link_local_to_global,
             link_global_to_local=model.link_global_to_local,
             active_dofs_per_segment=model.active_dofs_per_segment,
+            joint_basis=model.B_joint,
+            joint_reference=model.xi_ref_joint,
+            link_basis_rows=model.link_basis_rows,
             link_basis_z1_values=model.scaled_B_Z1_values,
             link_basis_z2_values=model.scaled_B_Z2_values,
-            link_basis_rows=model.link_basis_rows,
             link_reference_z1=model.xi_ref_Z1,
             link_reference_z2=model.xi_ref_Z2,
-            segment_lengths=model.segment_lengths,
-            cell_widths=model.cell_widths,
             weighted_inertias=model.weighted_inertias,
             gravity_base=model.gravity_base,
+            strain_parameterization=None
+            if model._uses_fixed_strain_basis
+            else GVSStrainOperands.from_model(model),
         )
 
 
-class GVSFloatingOperands(eqx.Module):
+class GVSFloatingOperands(FloatingRodOperands):
     """Runtime data for a statically augmented floating GVS Warp pipeline.
 
     Local joint and link operands are shared with :class:`GVSOperands`.
@@ -184,29 +169,6 @@ class GVSFloatingOperands(eqx.Module):
     of the fixed persistent kernel and allocate augmented workspaces only for
     floating models.
     """
-
-    num_segments: int = eqx.field(static=True)
-    num_internal_dofs: int = eqx.field(static=True)
-    num_velocities: int = eqx.field(static=True)
-    max_dof: int = eqx.field(static=True)
-    num_cells: int = eqx.field(static=True)
-    block_dim: int = eqx.field(static=True)
-    joint_basis: Array
-    joint_reference: Array
-    joint_local_to_global: Array
-    joint_global_to_local: Array
-    link_local_to_global: Array
-    link_global_to_local: Array
-    active_dofs_per_segment: Array
-    link_basis_z1_values: Array
-    link_basis_z2_values: Array
-    link_basis_rows: Array
-    link_reference_z1: Array
-    link_reference_z2: Array
-    segment_lengths: Array
-    cell_widths: Array
-    weighted_inertias: Array
-    gravity_world: Array
 
     strain_parameterization: GVSStrainOperands | None = None
 
@@ -229,31 +191,31 @@ class GVSFloatingOperands(eqx.Module):
         if not model.floating_base:
             raise ValueError("Floating GVS Warp operands require a floating model.")
         return cls(
-            strain_parameterization=None
-            if model._uses_fixed_strain_basis
-            else GVSStrainOperands.from_model(model),
             num_segments=model.num_segments,
+            num_cells=model.max_num_integration_points - 1,
             num_internal_dofs=model.num_internal_dofs,
             num_velocities=model.num_velocities,
             max_dof=model.max_dof,
-            num_cells=model.max_num_integration_points - 1,
             block_dim=block_dim,
-            joint_basis=model.B_joint,
-            joint_reference=model.xi_ref_joint,
+            segment_lengths=model.segment_lengths,
+            cell_widths=model.cell_widths,
             joint_local_to_global=model.joint_local_to_global,
             joint_global_to_local=model.joint_global_to_local,
             link_local_to_global=model.link_local_to_global,
             link_global_to_local=model.link_global_to_local,
             active_dofs_per_segment=model.active_dofs_per_segment,
+            joint_basis=model.B_joint,
+            joint_reference=model.xi_ref_joint,
+            link_basis_rows=model.link_basis_rows,
             link_basis_z1_values=model.scaled_B_Z1_values,
             link_basis_z2_values=model.scaled_B_Z2_values,
-            link_basis_rows=model.link_basis_rows,
             link_reference_z1=model.xi_ref_Z1,
             link_reference_z2=model.xi_ref_Z2,
-            segment_lengths=model.segment_lengths,
-            cell_widths=model.cell_widths,
             weighted_inertias=model.weighted_inertias,
             gravity_world=model.g,
+            strain_parameterization=None
+            if model._uses_fixed_strain_basis
+            else GVSStrainOperands.from_model(model),
         )
 
 
@@ -707,6 +669,62 @@ class GVSKinematicsShapes:
         return self.batch_size, self.num_dofs
 
 
+def dynamics_operands(model, device) -> GVSOperands | GVSFloatingOperands:
+    """Choose fixed or augmented GVS dynamics operands.
+
+    Args:
+        model: GVS model.
+        device: Target Warp device.
+
+    Returns:
+        Runtime model operands with a device-specific lane count.
+    """
+    cls = GVSFloatingOperands if model.floating_base else GVSOperands
+    return cls.from_model(
+        model, block_dim=gvs_block_dim(model.num_velocities, gpu=device.is_cuda)
+    )
+
+
+def recorded_dynamics_operands(model, device) -> GVSOperands | GVSFloatingOperands:
+    """Prepare the same GVS geometry and strain fields as the forward sweep.
+
+    Args:
+        model: Fixed or floating GVS model.
+        device: Target Warp device.
+
+    Returns:
+        Spatial dynamics operands with the model's strain parameterization.
+    """
+    return dynamics_operands(model, device)
+
+
+def recorded_kinematics_operands(model) -> RodKinematicsOperands:
+    """Prepare the relative sampling frame and the GVS basis.
+
+    Args:
+        model: Fixed or floating GVS model.
+
+    Returns:
+        Spatial sampling constants for the recorded segment grid.
+    """
+    operands = (
+        GVSFloatingKinematicsOperands.from_model(model, block_dim=1).relative
+        if model.floating_base
+        else GVSKinematicsOperands.from_model(model, block_dim=1)
+    )
+    return RodKinematicsOperands(
+        base_transform=operands.base_transform,
+        integration_points=operands.integration_points,
+        basis_type_index=operands.basis_type_index,
+        basis_active_params=operands.basis_active_params,
+        basis_order_params=operands.basis_order_params,
+        magnus_points=operands.magnus_points,
+        scale_rotational_basis_by_length=operands.scale_rotational_basis_by_length,
+        global_eps=operands.global_eps,
+        tangent_eps=operands.tangent_eps,
+    )
+
+
 __all__ = [
     "GVSFloatingKinematicsOperands",
     "GVSKinematicsOperands",
@@ -716,4 +734,7 @@ __all__ = [
     "GVSFloatingPipelineShapes",
     "GVSOperands",
     "GVSPipelineShapes",
+    "dynamics_operands",
+    "recorded_dynamics_operands",
+    "recorded_kinematics_operands",
 ]

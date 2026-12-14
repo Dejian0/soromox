@@ -1,66 +1,58 @@
-"""Evaluate material point kinematics from the node states saved by GVS dynamics."""
+"""Evaluate material point kinematics from the node states saved by rod dynamics."""
 
 import math
 
 import numpy as np
 import warp as wp
 
-from ...common.buffers import material_points
-from ...common.floating_kinematics import (
+from soromox.execution.warp.common.buffers import (
+    material_points as validate_material_points,
+)
+from soromox.execution.warp.common.floating_kinematics import (
     _compose_spatial_jacobians_at,
     _compose_spatial_poses_at,
 )
-from ...common.recorded import (
+from soromox.execution.warp.common.recorded import (
     RecordedArena,
     RecordedLayout,
     RecordedWork,
     make_recorded_kernel,
     recorded_placeholder,
 )
-from ..kinematics import (
+from soromox.execution.warp.rod.operands import RodKinematicsOperands
+from soromox.execution.warp.rod.samples import (
     SPATIAL_DIM,
-    GVSSamplesData,
-    _gvs_samples_at,
+    RodSamplesData,
     _load_node_pose,
     _relative_pose_from_inverse_adjoint,
     _store_node_pose,
     material_sample_at,
+    rod_samples_at,
     segment_start_at,
 )
-from ..operands import GVSFloatingKinematicsOperands, GVSKinematicsOperands
-from ..strain_parameterization import sample_strain_data
-
-__all__ = ["DifferentiableGVSKinematics", "DifferentiableGVSKinematicsBatch"]
+from soromox.execution.warp.rod.strain import sample_strain_data
 
 
-class DifferentiableGVSKinematics:
-    """Evaluate material samples from an existing recorded dynamics history.
+class RecordedKinematics:
+    """Bind material samples to the spatial nodes retained by a dynamics recording."""
 
-    Each sample stays at a fixed fraction of its segment as the length changes.
-    """
-
-    def __init__(self, model, samples, dynamics):
-        """Prepare fixed sample topology and immutable kinematic operands.
+    def __init__(self, operands: RodKinematicsOperands, material_points, dynamics):
+        """Bind material points to a spatial dynamics recording.
 
         Args:
-            model: Canonical GVS model used by the recorded dynamics evaluator.
-            samples: Nonempty physical sample coordinates in the original model [m].
-            dynamics: DifferentiableGVSDynamics supplying native strain operands.
+            operands: Geometry, basis and numerical tolerances for sampling the rod.
+            material_points: Reference distances from the base in meters.
+            dynamics: Recorded dynamics supplying the device and link strain arrays.
 
         Returns:
-            None. Copies immutable operands to the evaluator device.
+            None. Stores the constant device arrays and sample locations.
         """
         self.dynamics = dynamics
         self.device = dynamics.device
-        self.floating_base = bool(model.floating_base)
-        operands = (
-            GVSFloatingKinematicsOperands.from_model(model, block_dim=1).relative
-            if self.floating_base
-            else GVSKinematicsOperands.from_model(model, block_dim=1)
-        )
-        lengths = np.asarray(model.segment_lengths)
+        self.floating_base = dynamics.floating
+        lengths = np.asarray(dynamics.operands.segment_lengths)
         starts = np.concatenate(([0.0], np.cumsum(lengths)))
-        samples = material_points(samples, starts[-1])
+        samples = validate_material_points(material_points, starts[-1])
         segments = np.clip(
             np.searchsorted(starts, samples, side="left") - 1, 0, len(lengths) - 1
         )
@@ -117,7 +109,7 @@ class DifferentiableGVSKinematics:
             Pair (poses, jacobians) shaped (1,S,4,4) and (1,S,6,Nv).
         """
         if not hasattr(self, "_batch"):
-            self._batch = DifferentiableGVSKinematicsBatch([self])
+            self._batch = RecordedKinematicsBatch([self])
         return self._batch.evaluate([q], [history], parameters=[parameters])[0]
 
 
@@ -172,7 +164,7 @@ class _KinematicsData:
     sample_segments: wp.array[wp.int32]
     sample_fractions: wp.array[wp.float64]
     node_pose: wp.array2d[wp.float64]
-    samples: GVSSamplesData
+    samples: RodSamplesData
     world_poses: wp.array4d[wp.float64]
     world_jacobians: wp.array4d[wp.float64]
 
@@ -250,7 +242,7 @@ def _sample_kinematics(frame: _KinematicsData, sample: int):
         frame.sample_segments[sample],
         frame.sample_fractions[sample],
     )
-    _gvs_samples_at(data, 0, sample)
+    rod_samples_at(data, 0, sample)
     if frame.floating_base:
         _compose_spatial_poses_at(0, sample, frame.q, data.poses, frame.world_poses)
         _compose_spatial_jacobians_at(
@@ -263,7 +255,7 @@ _COPY_JACOBIAN = make_recorded_kernel(_copy_kinematics_jacobian, _KinematicsData
 _SAMPLES = make_recorded_kernel(_sample_kinematics, _KinematicsData)
 
 
-class DifferentiableGVSKinematicsBatch:
+class RecordedKinematicsBatch:
     """Compute poses and Jacobians for rods with different models and sample counts.
 
     Each call shares three kernel launches across the batch and allocates a fresh
@@ -276,7 +268,7 @@ class DifferentiableGVSKinematicsBatch:
         """Cache workspace shapes and compact per-stage work maps.
 
         Args:
-            evaluators: Nonempty ordered DifferentiableGVSKinematics instances on one device.
+            evaluators: Nonempty ordered RecordedKinematics instances on one device.
 
         Returns:
             None. Prepares immutable shapes and defers pointer-layout compilation until use.
@@ -377,9 +369,9 @@ class DifferentiableGVSKinematicsBatch:
                 frame.cell_adjoint,
                 lengths,
             ) = placeholders[5 * i : 5 * i + 5]
-            data = GVSSamplesData()
+            data = RodSamplesData()
             data.strain = evaluator.sample_strain
-            for name in GVSSamplesData.vars:
+            for name in RodSamplesData.vars:
                 if name in evaluator.constants:
                     setattr(data, name, evaluator.constants[name])
             data.q_internal, data.s = buffers["q_internal"], buffers["s"]
@@ -454,7 +446,7 @@ class DifferentiableGVSKinematicsBatch:
         return outputs
 
 
-class _DenseKinematicsBatch(DifferentiableGVSKinematicsBatch):
+class DenseKinematicsBatch(RecordedKinematicsBatch):
     """Return batched pose and Jacobian arrays for WarpEvaluator."""
 
     _dense = True

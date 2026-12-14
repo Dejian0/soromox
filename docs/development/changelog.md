@@ -14,6 +14,10 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Added
 
+- [WarpEvaluator](../api/execution/warp/index.md#differentiate-an-evaluation)
+  now records PlanarPCS and PCS dynamics, poses and inertial Jacobians on
+  a single Warp tape for gradients with respect to configuration and velocity.
+
 ### Changed
 
 ### Performance
@@ -21,6 +25,17 @@ Describe the delta from the last release, not intermediate development changes.
 ### Deprecated
 
 ### Breaking changes
+
+- Under `soromox.execution`, import `RodCellTermsData`, `RodSamplesData`
+  and `RodStrainData` from `warp.rod.cell`, `warp.rod.samples` and
+  `warp.rod.strain` respectively.
+- Replace `DifferentiableGVSDynamics` and `DifferentiableGVSKinematics` with
+  `warp.gvs.recording.dynamics(model, device)` and
+  `warp.gvs.recording.kinematics(model, material_points, dynamics)`.
+  The same factories in `warp.pcs.recording` support PlanarPCS and PCS.
+  Import `RecordedDynamicsBatch` from `warp.recording.dynamics` and
+  `RecordedKinematicsBatch` from `warp.recording.kinematics` in place of the GVS
+  batch aliases.
 
 ### Fixed
 

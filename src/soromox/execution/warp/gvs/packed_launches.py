@@ -3,10 +3,18 @@
 import numpy as np
 import warp as wp
 
+from soromox.execution.warp.common.buffers import (
+    array,
+    chain_workspace,
+    named_workspace,
+)
+from soromox.execution.warp.common.packed_launches import PackedLaunches, descriptor
+from soromox.execution.warp.rod.cell import RodCellTermsData
+from soromox.execution.warp.rod.samples import RodSamplesData
+from soromox.execution.warp.rod.strain import sample_strain_data
+
 from ..common import floating_kinematics as floating
 from ..common import joints, joints_cooperative
-from ..common.buffers import array, chain_workspace, named_workspace
-from ..common.packed_launches import PackedLaunches, descriptor
 from . import cell, kinematics, packed
 from .operands import (
     GVSFloatingKinematicsOperands,
@@ -14,16 +22,16 @@ from .operands import (
     GVSKinematicsOperands,
     GVSKinematicsShapes,
     GVSPipelineShapes,
+    dynamics_operands,
 )
-from .prepared_launches import _LocalTerms, operands
-from .strain_parameterization import sample_strain_data
+from .prepared_launches import _LocalTerms
 
 
 @wp.struct
 class _ParameterizedCells:
     """Cell inputs and strain derivatives shared by a rod's tangent columns."""
 
-    data: cell.GVSCellTermsData
+    data: RodCellTermsData
     projection: wp.array[cell.CellProjection]
     derivatives: wp.array3d[wp.float64]
 
@@ -152,7 +160,7 @@ class PackedGVSLaunches(PackedLaunches):
         self.zero = []
         for model in models:
             if operation is None:
-                op = operands(model, device)
+                op = dynamics_operands(model, device)
             else:
                 op = (
                     GVSFloatingKinematicsOperands.from_model(
@@ -249,7 +257,7 @@ class PackedGVSLaunches(PackedLaunches):
         cells, links = [], []
         parameterized, cell_work, column_work = [], [], []
         for op, local in zip(self.ops, self.local, strict=True):
-            data = cell.GVSCellTermsData()
+            data = RodCellTermsData()
             data.q_link, data.v_link = local.q_link, local.v_link
             for name, value in local.cell_outputs.items():
                 setattr(data, name, value)
@@ -287,7 +295,7 @@ class PackedGVSLaunches(PackedLaunches):
                 self._stage(_evaluate_cells, table, cell_work)
         if not cells:
             return
-        cell_table = self._table(cells, cell.GVSCellTermsData)
+        cell_table = self._table(cells, RodCellTermsData)
         if self.device.is_cuda:
             self._stage(
                 cell.packed_cooperative_cell_terms_kernel,
@@ -398,9 +406,7 @@ class PackedGVSLaunches(PackedLaunches):
         node_type = (
             kinematics.GVSNodePosesData if pose_only else kinematics.GVSNodeStatesData
         )
-        sample_type = (
-            kinematics.GVSPoseSamplesData if pose_only else kinematics.GVSSamplesData
-        )
+        sample_type = kinematics.GVSPoseSamplesData if pose_only else RodSamplesData
         nodes, samples, poses, jacobians = [], [], [], []
         node_work, sample_work, base_work = [], [], []
         for i, (model, op, local, q_row, points, out) in enumerate(

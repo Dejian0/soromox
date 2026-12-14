@@ -4,10 +4,8 @@ Use the public GVS methods for ordinary model queries. Integrators can
 supply preallocated Warp arrays to the kernels and launch functions here.
 Callers own those buffers and specify the launch order.
 
-For native Warp gradients, call ``DifferentiableGVSDynamics`` and related
-evaluators inside a ``wp.Tape``. They share the forward operators and retain a separate
-history for each call. ``DifferentiableGVSKinematics`` reads the history from
-``DifferentiableGVSDynamicsBatch`` to sample poses and inertial Jacobians.
+Use ``WarpEvaluator`` to record dynamics and kinematics on a ``wp.Tape``.
+The ``recording`` module prepares individual spatial recorders for direct use.
 """
 
 from __future__ import annotations
@@ -19,7 +17,6 @@ __all__ = [
     "launch_parameterized_gvs_kinematics",
     "launch_parameterized_cell_terms",
     "homogeneous_parameterized_cell_terms_kernel",
-    "GVSStrainData",
     "PreparedGVSParameters",
     "GVSDesignParameters",
     "GVSDesignParametersBatch",
@@ -28,10 +25,6 @@ __all__ = [
     "execute_material_response",
     "GVSStrainOperands",
     "native_strain_data",
-    "DifferentiableGVSKinematics",
-    "DifferentiableGVSKinematicsBatch",
-    "DifferentiableGVSDynamics",
-    "DifferentiableGVSDynamicsBatch",
     "DifferentiableGVSThreadlike",
     "DifferentiableGVSThreadlikeBatch",
     "GVSChainData",
@@ -45,7 +38,6 @@ __all__ = [
     "GVSPoseSamplesData",
     "GVSPoseTwistSamplesData",
     "GVSSampleVJPData",
-    "GVSSamplesData",
     "GVSThreadlikeForceBlockData",
     "GVSThreadlikeForceData",
     "GVSThreadlikeMatrixData",
@@ -58,7 +50,6 @@ __all__ = [
     "make_packed_chain_sweep_work",
     "packed_mixed_chain_sweep_kernel",
     "packed_mixed_chain_projection_kernel",
-    "GVSCellTermsData",
     "packed_cell_terms_kernel",
     "packed_cooperative_cell_terms_kernel",
     "homogeneous_cooperative_cell_terms_kernel",
@@ -108,7 +99,6 @@ __all__ = [
 ]
 
 _PUBLIC_MODULES = {
-    "GVSStrainData": "strain_parameterization",
     "homogeneous_parameterized_cell_terms_kernel": "cell",
     "launch_parameterized_cell_terms": "cell",
     "launch_parameterized_gvs_kinematics": "kinematics",
@@ -120,12 +110,8 @@ _PUBLIC_MODULES = {
     "execute_material_response": "material",
     "GVSStrainOperands": "operands",
     "native_strain_data": "strain_parameterization",
-    "DifferentiableGVSKinematics": "recorded.kinematics",
-    "DifferentiableGVSKinematicsBatch": "recorded.kinematics",
-    "DifferentiableGVSDynamics": "recorded",
-    "DifferentiableGVSDynamicsBatch": "recorded",
-    "DifferentiableGVSThreadlike": "recorded",
-    "DifferentiableGVSThreadlikeBatch": "recorded",
+    "DifferentiableGVSThreadlike": "recorded.executor",
+    "DifferentiableGVSThreadlikeBatch": "recorded.executor",
     "GVSChainData": "chain",
     "GVSCooperativeNodeVJPData": "directional_kinematics",
     "GVSFloatingChainData": "floating_chain",
@@ -137,7 +123,6 @@ _PUBLIC_MODULES = {
     "GVSPoseSamplesData": "kinematics",
     "GVSPoseTwistSamplesData": "directional_kinematics",
     "GVSSampleVJPData": "directional_kinematics",
-    "GVSSamplesData": "kinematics",
     "GVSThreadlikeForceBlockData": "actuation.threadlike",
     "GVSThreadlikeForceData": "actuation.threadlike",
     "GVSThreadlikeMatrixData": "actuation.threadlike",
@@ -150,7 +135,6 @@ _PUBLIC_MODULES = {
     "make_packed_chain_sweep_work": "packed",
     "packed_mixed_chain_sweep_kernel": "packed",
     "packed_mixed_chain_projection_kernel": "packed",
-    "GVSCellTermsData": "cell",
     "packed_cell_terms_kernel": "cell",
     "packed_cooperative_cell_terms_kernel": "cell",
     "homogeneous_cooperative_cell_terms_kernel": "cell",

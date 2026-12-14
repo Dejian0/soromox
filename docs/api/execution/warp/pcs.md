@@ -1,10 +1,15 @@
 # PCS Warp Integration API
 
 Use the [Warp evaluator](index.md) for planar or spatial PCS dynamics and
-kinematics with native Warp arrays. For dynamics gradients, apply
-[JAX transformations](../../../user-guide/differentiation.md) to the system
-methods. The Jacobian products below provide kinematic derivatives directly
+kinematics with native Warp arrays. You can record these outputs on a Warp
+tape to differentiate them with respect to configuration and velocity.
+The Jacobian products below also provide kinematic derivatives directly
 on Warp arrays.
+
+For planar rods, recorded poses use the same angles as the JAX system methods.
+A fixed base preserves complete turns. A floating base returns the principal
+angle, so it may differ from the angle returned by `launch` by a multiple of
+2π.
 
 ## Linear threadlike actuation
 

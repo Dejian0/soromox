@@ -31,7 +31,6 @@ def test_gvs_public_names_are_discoverable_without_loading_warp() -> None:
         "GVSPoseSamplesData",
         "GVSPoseTwistSamplesData",
         "GVSSampleVJPData",
-        "GVSSamplesData",
         "GVSThreadlikeForceBlockData",
         "GVSThreadlikeForceData",
         "GVSThreadlikeMatrixData",
@@ -44,7 +43,6 @@ def test_gvs_public_names_are_discoverable_without_loading_warp() -> None:
         "make_packed_chain_sweep_work",
         "packed_mixed_chain_sweep_kernel",
         "packed_mixed_chain_projection_kernel",
-        "GVSCellTermsData",
         "packed_cell_terms_kernel",
         "packed_cooperative_cell_terms_kernel",
         "homogeneous_cooperative_cell_terms_kernel",
@@ -97,17 +95,12 @@ def test_gvs_public_names_are_discoverable_without_loading_warp() -> None:
             "PreparedGVSParameters",
             "GVSDesignParameters",
             "GVSDesignParametersBatch",
-            "DifferentiableGVSKinematics",
-            "DifferentiableGVSKinematicsBatch",
-            "DifferentiableGVSDynamics",
-            "DifferentiableGVSDynamicsBatch",
             "DifferentiableGVSThreadlike",
             "DifferentiableGVSThreadlikeBatch",
             "GVSMaterialOperands",
             "DifferentiableGVSMaterial",
             "execute_material_response",
             "GVSStrainOperands",
-            "GVSStrainData",
             "native_strain_data",
             "homogeneous_parameterized_cell_terms_kernel",
             "launch_parameterized_cell_terms",
@@ -643,3 +636,66 @@ def test_pcs_operand_contract_does_not_eagerly_load_kernel_modules() -> None:
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_rod_strain_bindings() -> None:
+    """Check the native strain field shared by rod cells and material samples.
+
+    Returns:
+        None. Verifies the Warp field type and the fixed basis default.
+    """
+    pytest.importorskip("warp")
+    from soromox.execution.warp.gvs import native_strain_data
+    from soromox.execution.warp.rod.cell import RodCellTermsData
+    from soromox.execution.warp.rod.samples import RodSamplesData
+    from soromox.execution.warp.rod.strain import RodStrainData
+
+    for descriptor in (RodCellTermsData, RodSamplesData):
+        assert descriptor.vars["strain"].type is RodStrainData
+        data = descriptor()
+        data.strain = native_strain_data(None, device="cpu")
+        assert data.strain.kinds is None
+
+
+def test_warp_model_import_boundaries() -> None:
+    """Keep spatial primitives, recording and model adapters independent.
+
+    Returns:
+        None. Reports each forbidden direct import with its file and line.
+    """
+    import ast
+    from importlib.util import resolve_name
+    from pathlib import Path
+
+    import soromox.execution.warp as warp
+
+    root = Path(warp.__file__).parent
+    forbidden = {
+        "common": {"gvs", "pcs", "rod", "recording"},
+        "rod": {"gvs", "pcs", "recording"},
+        "recording": {"gvs", "pcs"},
+        "pcs": {"gvs"},
+        "gvs": {"pcs"},
+    }
+    violations = []
+    for layer, excluded in forbidden.items():
+        for path in (root / layer).rglob("*.py"):
+            relative = path.relative_to(root)
+            package = ".".join((warp.__name__, *relative.parent.parts))
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.ImportFrom):
+                    source = "." * node.level + (node.module or "")
+                    module = resolve_name(source, package)
+                    imports = [f"{module}.{alias.name}" for alias in node.names]
+                elif isinstance(node, ast.Import):
+                    imports = [alias.name for alias in node.names]
+                else:
+                    continue
+                for name in imports:
+                    if name.startswith(warp.__name__ + "."):
+                        target = name.removeprefix(warp.__name__ + ".").split(".")[0]
+                        if target in excluded:
+                            violations.append(
+                                f"{relative}:{node.lineno} imports {name}"
+                            )
+    assert not violations, "\n".join(violations)

@@ -5,29 +5,6 @@ native Warp arrays. The kernels below also support custom launch schedules.
 
 ## Native recorded differentiation
 
-To differentiate a tip pose, prepare both operations on the same evaluator.
-Set `requires_grad=True` on the inputs you want to differentiate and keep
-their values fixed until the backward pass finishes.
-
-```python
-import warp as wp
-from soromox.execution.warp import WarpEvaluator
-
-rod = WarpEvaluator(model, device=q.device)
-dynamics = rod.prepare_dynamics_terms()
-tip = rod.prepare_kinematics(material_points=[float(model.length)], outputs="pose")
-
-with wp.Tape() as tape:
-    terms = dynamics.record(q, v, retain_kinematics=True)
-    samples = tip.record_from(terms)
-
-tape.backward(grads={samples.poses: pose_seed})
-```
-
-Here `pose_seed` is the derivative of the loss with respect to `samples.poses`.
-For a loss on dynamics alone, call `dynamics.record(q, v)`
-and seed the relevant dynamics terms directly.
-
 To differentiate physical parameters, call `validate()` on
 `GVSDesignParameters` or `GVSDesignParametersBatch` after edits and pass
 `parameters=design.prepare()` to `dynamics.record` inside the tape.
@@ -45,8 +22,9 @@ The evaluator takes full `q` and `v` arrays. Kernels that operate on the
 internal state use `q_internal` and `v_internal`. These arrays contain both
 joint coordinates and link strain coefficients, or their rates.
 `JointTermsData` takes the internal arrays and selects individual joint values
-(`q_joint`, `v_joint`) through the joint index map. `GVSCellTermsData` takes
-the padded arrays `q_link` and `v_link` gathered for each link.
+(`q_joint`, `v_joint`) through the joint index map. `RodCellTermsData` from
+`soromox.execution.warp.rod.cell` takes the padded arrays `q_link` and
+`v_link` gathered for each link.
 
 Kernels named `homogeneous_*` take one `*Data` struct for a batch with a common
 coordinate layout. Arrays with a world axis can vary by rod. The remaining
@@ -74,7 +52,7 @@ Use JAX for straight-span relative kinematics with configuration-dependent strai
 
 For direct launches, convert the `strain_parameterization` field of
 `GVSOperands` or `GVSKinematicsOperands` with `native_strain_data`.
-Bind the result to `GVSCellTermsData.strain` or pass it as
+Bind the result to `RodCellTermsData.strain` or pass it as
 `strain_parameterization=` to a directional launcher.
 
 ## Linear threadlike actuation

@@ -15,18 +15,17 @@ from ..types import KinematicsOperation
 from .common.buffers import array, material_points
 from .common.recorded import RecordedViews
 from .gvs import prepared_launches as gvs_launches
+from .gvs import recording as gvs_recording
 from .gvs.packed_launches import PackedGVSLaunches
-from .gvs.recorded.executor import (
-    DifferentiableGVSDynamics,
-    DifferentiableGVSDynamicsBatch,
-    _DenseDynamicsBatch,
-)
-from .gvs.recorded.kinematics import (
-    DifferentiableGVSKinematics,
-    DifferentiableGVSKinematicsBatch,
-    _DenseKinematicsBatch,
-)
+from .pcs import planar
 from .pcs import prepared_launches as pcs_launches
+from .pcs import recording as pcs_recording
+from .recording.dynamics import (
+    DenseDynamicsBatch,
+    RecordedDynamics,
+    RecordedDynamicsBatch,
+)
+from .recording.kinematics import DenseKinematicsBatch, RecordedKinematicsBatch
 
 if TYPE_CHECKING:
     from .gvs.operands import GVSOperandSource
@@ -67,13 +66,25 @@ class Kinematics(NamedTuple):
 
 
 class _KinematicsHistory(NamedTuple):
-    """Configuration, parameter and node bindings of a particular tape evaluation."""
+    """State retained by one dynamics recording for subsequent material sampling.
+
+    Attributes:
+        owner: Evaluator that recorded the dynamics.
+        tape: Warp tape containing the recording.
+        launch_index: Index of the final dynamics launch on the tape.
+        launch: Launch object used to detect a reset of the tape.
+        q: Configuration inputs in model coordinates, in the caller's batch layout.
+        q_rows: Configuration rows used by the spatial sampler after any base conversion.
+        parameters: Physical parameter bindings in model order.
+        nodes: Retained spatial node states for each rod.
+    """
 
     owner: WarpEvaluator
     tape: wp.Tape
     launch_index: int
     launch: object
-    q: Sequence
+    q: _Rows
+    q_rows: Sequence
     parameters: tuple
     nodes: list
 
@@ -189,8 +200,10 @@ class WarpEvaluator:
                     "GVS strain requires a native Warp implementation"
                 )
             self._launches = gvs_launches
+            self._recording = gvs_recording
         elif hasattr(model, "active_strain_indices"):
             self._launches = pcs_launches
+            self._recording = pcs_recording
         else:
             raise TypeError("Expected PlanarPCS, PCS or GVS")
         self.model = model
@@ -234,31 +247,27 @@ class WarpEvaluator:
         """Report whether the selected model family supports native dynamics AD.
 
         Returns:
-            True for GVS.
+            True for PlanarPCS, PCS and GVS.
         """
-        return self._is_gvs
+        return True
 
     @cached_property
-    def _recorders(self):
-        """Prepare the shared GVS operand bindings once.
+    def _recorders(self) -> tuple[RecordedDynamics, ...]:
+        """Prepare the shared spatial operand bindings once.
 
         Returns:
             Single-rod evaluators in batch order.
         """
         if self._rods:
             return tuple(r._recorders[0] for r in self._rods)
-        recorder = DifferentiableGVSDynamics(
-            self._launches.operands(self.model, self.device),
-            device=self.device,
-            floating=self.model.floating_base,
-        )
+        recorder = self._recording.dynamics(self.model, self.device)
         return (recorder,) * self.batch_size
 
     def prepare_dynamics_terms(self) -> DynamicsEvaluator:
         """Prepare inertia, velocity bias and gravity evaluation.
 
         Returns:
-            Operation with reusable forward workspace and optional GVS recording.
+            Operation with reusable forward workspace and optional recording.
         """
         return DynamicsEvaluator(self)
 
@@ -280,7 +289,7 @@ class WarpEvaluator:
                 fields in the result are `None`.
 
         Returns:
-            Operation for forward launches and GVS material point recordings.
+            Operation for forward launches and material point recordings.
         """
         if outputs not in ("pose", "jacobian", "both"):
             raise ValueError("Expected pose, jacobian or both")
@@ -338,6 +347,7 @@ class DynamicsEvaluator:
         self._q = (n, model.num_coordinates)
         self._v = (n, model.num_velocities)
         self._matrix = (*self._v, model.num_velocities)
+        self._planar_base = model.is_planar and model.floating_base
         if not packed:
             self._launch = owner._launches.dynamics(model, n, owner.device)
 
@@ -355,7 +365,11 @@ class DynamicsEvaluator:
                 [(1, width)] * count,
                 device=self.owner.device,
             )
-            for width in (self._q[1], self._v[1])
+            for width in (
+                (self._q[1] + 4, self._v[1] + 3)
+                if self._planar_base
+                else (self._q[1], self._v[1])
+            )
         )
 
     @property
@@ -363,7 +377,7 @@ class DynamicsEvaluator:
         """Report whether the prepared dynamics can run on a tape.
 
         Returns:
-            True for GVS.
+            True for PlanarPCS, PCS and GVS.
         """
         return self.owner.supports_recording
 
@@ -431,6 +445,35 @@ class DynamicsEvaluator:
             with wp.ScopedDevice(device):
                 self._launch(q, v, buffers)
 
+    def _record_state(self, q, v):
+        """Validate the public state and convert a planar floating base if present.
+
+        Args:
+            q: Configuration array in the model coordinates.
+            v: Velocity array in the model coordinates.
+
+        Returns:
+            Validated configurations and velocities for the spatial recording.
+        """
+        _check_array(q, self._q, self.owner.device)
+        _check_array(v, self._v, self.owner.device)
+        return planar.launch_planar_lift_base(q, v) if self._planar_base else (q, v)
+
+    def _record_terms(self, terms, history, index=0):
+        """Return recorded results in the model's velocity coordinates.
+
+        Args:
+            terms: Recorded inertia, velocity bias and gravity arrays.
+            history: Retained spatial nodes or None when sampling is disabled.
+            index: Rod index in the batch history.
+
+        Returns:
+            Dynamics terms and their associated history in model coordinates.
+        """
+        if self._planar_base:
+            terms = planar.launch_planar_project_terms(*terms)
+        return DynamicsTerms(*terms, history, index)
+
     def record(
         self,
         q: _Rows,
@@ -441,7 +484,7 @@ class DynamicsEvaluator:
         | None = None,
         retain_kinematics: bool = False,
     ) -> DynamicsTerms | list[DynamicsTerms]:
-        """Record GVS dynamics on the active Warp tape.
+        """Record dynamics on the active Warp tape.
 
         Each call owns its workspace. Keep the inputs unchanged until the
         backward pass finishes.
@@ -449,7 +492,7 @@ class DynamicsEvaluator:
         Args:
             q: Generalized configurations (E, Nq) or ordered one-row arrays.
             v: Generalized velocities (E, Nv) or ordered one-row arrays.
-            parameters: A shared bundle for a dense batch or one entry per model
+            parameters: For GVS only. A shared bundle for a dense batch or one entry per model
                 for `from_models`. Use `None` for the original model parameters.
             retain_kinematics: Save node states for `record_from()`.
 
@@ -457,29 +500,37 @@ class DynamicsEvaluator:
             Fresh DynamicsTerms or a list in model order.
         """
         owner = self.owner
-        if not self.supports_recording:
-            raise NotImplementedError("PCS dynamics recording is unavailable")
         tape = wp._src.context.runtime.tape
         if tape is None:
             raise RuntimeError("record requires an active wp.Tape")
         n = owner.batch_size
+        params = (
+            tuple(parameters)
+            if owner._rods and parameters is not None
+            else (parameters,) * n
+        )
+        if not owner._is_gvs and any(p is not None for p in params):
+            raise ValueError("Physical parameter recording requires GVS")
         if owner._rods:
-            q_rows, v_rows = tuple(q), tuple(v)
-            params = (None,) * n if parameters is None else tuple(parameters)
+            q = tuple(q)
+            if owner._is_gvs:
+                q_rows, v_rows = q, tuple(v)
+            else:
+                states = [
+                    child._record_state(qi, vi)
+                    for child, qi, vi in zip(self._children, q, v, strict=True)
+                ]
+                q_rows, v_rows = zip(*states, strict=True)
         else:
-            _check_array(q, self._q, owner.device)
-            _check_array(v, self._v, owner.device)
+            q_spatial, v_spatial = self._record_state(q, v)
             if n == 1:
-                q_rows, v_rows = (q,), (v,)
+                q_rows, v_rows = (q_spatial,), (v_spatial,)
             else:
                 q_views, v_views = self._input_views
-                q_rows = q_views.bind(q, references=True)
-                v_rows = v_views.bind(v, references=True)
-            params = (parameters,) * n
+                q_rows = q_views.bind(q_spatial, references=True)
+                v_rows = v_views.bind(v_spatial, references=True)
         if retain_kinematics not in self._batches:
-            batch_type = (
-                DifferentiableGVSDynamicsBatch if owner._rods else _DenseDynamicsBatch
-            )
+            batch_type = RecordedDynamicsBatch if owner._rods else DenseDynamicsBatch
             self._batches[retain_kinematics] = batch_type(
                 owner._recorders, retain_kinematics=retain_kinematics
             )
@@ -495,17 +546,20 @@ class DynamicsEvaluator:
                 tape,
                 len(tape.launches) - 1,
                 tape.launches[-1],
+                q,
                 q_rows,
                 params,
                 nodes,
             )
         if owner._rods:
             return [
-                DynamicsTerms(*(a.array() for a in r[:3]), history, i)
+                self._children[i]._record_terms(
+                    tuple(a.array() for a in r[:3]), history, i
+                )
                 for i, r in enumerate(results)
             ]
         terms, _ = results
-        return DynamicsTerms(*terms, history)
+        return self._record_terms(terms, history)
 
 
 class KinematicsEvaluator:
@@ -553,11 +607,11 @@ class KinematicsEvaluator:
             self._s = array(np.broadcast_to(points, (n, count)), device)
         if type(count) is not int or count < 1:
             raise ValueError("num_samples must be a positive integer")
-        planar = model.is_planar
+        is_planar = model.is_planar
         self._q = (n, model.num_coordinates)
         self._samples = (n, count)
-        self._poses = (n, count, 3) if planar else (n, count, 4, 4)
-        self._jac = (n, count, 3 if planar else 6, model.num_velocities)
+        self._poses = (n, count, 3) if is_planar else (n, count, 4, 4)
+        self._jac = (n, count, 3 if is_planar else 6, model.num_velocities)
         if not packed:
             self._launch = owner._launches.kinematics(
                 model, n, device, count, operation
@@ -656,7 +710,7 @@ class KinematicsEvaluator:
         """Report support for sampling saved node states.
 
         Returns:
-            True for GVS material points.
+            True for fixed material points.
         """
         return self.owner.supports_recording and self._points is not None
 
@@ -665,24 +719,26 @@ class KinematicsEvaluator:
         """Prepare the matching recorded sample layout.
 
         Returns:
-            GVS batch sampler sharing its parent's recording operands.
+            Spatial batch sampler sharing its parent's recording operands.
         """
         owner = self.owner
         if owner._rods:
             samplers = [
-                DifferentiableGVSKinematics(c.owner.model, c._points, d)
-                for c, d in zip(self._children, owner._recorders, strict=True)
+                owner._recording.kinematics(child.owner.model, child._points, recorder)
+                for child, recorder in zip(
+                    self._children, owner._recorders, strict=True
+                )
             ]
-            return DifferentiableGVSKinematicsBatch(samplers)
-        sampler = DifferentiableGVSKinematics(
+            return RecordedKinematicsBatch(samplers)
+        sampler = owner._recording.kinematics(
             owner.model, self._points, owner._recorders[0]
         )
-        return _DenseKinematicsBatch([sampler] * owner.batch_size)
+        return DenseKinematicsBatch([sampler] * owner.batch_size)
 
     def record_from(
         self, dynamics: DynamicsTerms | Sequence[DynamicsTerms]
     ) -> Kinematics | list[Kinematics]:
-        """Sample a GVS state on the same active tape as the dynamics call.
+        """Sample a state on the same active tape as the dynamics call.
 
         The samples use the configuration and physical parameters saved by
         `record`. For a group of rods, pass all results in their original order.
@@ -694,14 +750,47 @@ class KinematicsEvaluator:
             Recorded Kinematics or a list in model order.
         """
         if not self.supports_recording:
-            raise NotImplementedError("Recording requires GVS material points")
+            raise NotImplementedError("Recording requires fixed material points")
         history = _KinematicsHistory.from_results(self.owner, dynamics)
         samples = self._sampler.evaluate(
-            history.q, history.nodes, parameters=history.parameters
+            history.q_rows, history.nodes, parameters=history.parameters
         )
         if self.owner._rods:
-            return [self._selected_outputs(*row) for row in samples]
-        return self._selected_outputs(*samples)
+            return [
+                child._recorded_outputs(q, *row)
+                for child, q, row in zip(
+                    self._children, history.q, samples, strict=True
+                )
+            ]
+        return self._recorded_outputs(history.q, *samples)
+
+    @cached_property
+    def _angles(self):
+        """Cache the unwrapped angle map for planar material samples.
+
+        Returns:
+            Curvature coefficients and yaw offsets, or None for floating bases.
+        """
+        return planar.planar_angle_map(
+            self.owner.model, self._points, self.owner.device
+        )
+
+    def _recorded_outputs(self, q, poses, jacobians):
+        """Convert spatial samples to the model's public pose and Jacobian format.
+
+        Args:
+            q: Configuration inputs in model coordinates.
+            poses: Recorded spatial transforms.
+            jacobians: Recorded spatial inertial Jacobians.
+
+        Returns:
+            Requested pose and Jacobian arrays in model coordinates.
+        """
+        if self.owner.model.is_planar:
+            poses, jacobians = planar.launch_planar_project_samples(
+                q, self._angles, self.owner.model.global_eps, poses, jacobians
+            )
+        return self._selected_outputs(poses, jacobians)
 
     def _selected_outputs(self, poses, jacobians) -> Kinematics:
         """Select the outputs requested when preparing this operation.
