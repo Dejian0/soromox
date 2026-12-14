@@ -39,8 +39,8 @@ SPATIAL_DIM = 6
 
 @wp.kernel(enable_backward=False)
 def spatial_local_operators_kernel(
-    q: wp.array2d[wp.float64],
-    qd: wp.array2d[wp.float64],
+    q_internal: wp.array2d[wp.float64],
+    v_internal: wp.array2d[wp.float64],
     active_indices: wp.array2d[wp.int32],
     active_scales: wp.array2d[wp.float64],
     reference_strain: wp.array2d[wp.float64],
@@ -53,8 +53,8 @@ def spatial_local_operators_kernel(
     """Evaluate spatial local operators for one environment-segment point.
 
     Args:
-        q: Batched active generalized coordinates.
-        qd: Batched active generalized velocities.
+        q_internal: Batched internal coordinates.
+        v_internal: Batched internal velocities.
         active_indices: Active-coordinate index of each strain component.
         active_scales: Scale applied to each active strain component.
         reference_strain: Segment reference strains.
@@ -89,8 +89,8 @@ def spatial_local_operators_kernel(
         global_index = active_indices[segment, local]
         if global_index >= 0:
             scale = active_scales[segment, local]
-            xi[local] += scale * q[environment, global_index]
-            xid[local] = scale * qd[environment, global_index]
+            xi[local] += scale * q_internal[environment, global_index]
+            xid[local] = scale * v_internal[environment, global_index]
         local += 1
 
     s = operator_points[segment, point]
@@ -180,8 +180,8 @@ def spatial_local_operators_kernel(
 
 
 def launch_spatial_local_operators(
-    q: wp.array2d[wp.float64],
-    qd: wp.array2d[wp.float64],
+    q_internal: wp.array2d[wp.float64],
+    v_internal: wp.array2d[wp.float64],
     active_indices: wp.array2d[wp.int32],
     active_scales: wp.array2d[wp.float64],
     reference_strain: wp.array2d[wp.float64],
@@ -194,8 +194,8 @@ def launch_spatial_local_operators(
     """Launch spatial PCS local SE(3) operator evaluation.
 
     Args:
-        q: FP64 active coordinates with shape ``(batch_size, num_dofs)``.
-        qd: FP64 active velocities with the same shape as ``q``.
+        q_internal: FP64 internal coordinates with shape ``(batch_size, num_dofs)``.
+        v_internal: FP64 internal velocities with the same shape as ``q_internal``.
         active_indices: Active-coordinate index of each spatial strain row.
         active_scales: Length-normalization scale of each strain row.
         reference_strain: Reference strain with shape ``(num_segments, 6)``.
@@ -212,10 +212,10 @@ def launch_spatial_local_operators(
 
     wp.launch(
         spatial_local_operators_kernel,
-        dim=q.shape[0] * active_indices.shape[0] * operator_points.shape[1],
+        dim=q_internal.shape[0] * active_indices.shape[0] * operator_points.shape[1],
         inputs=[
-            q,
-            qd,
+            q_internal,
+            v_internal,
             active_indices,
             active_scales,
             reference_strain,
@@ -258,7 +258,7 @@ def _make_spatial_persistent_chain_kernel(diagonal: bool) -> wp.Kernel:
         active_indices: wp.array2d[wp.int32],
         active_scales: wp.array2d[wp.float64],
         active_dof_ends: wp.array[wp.int32],
-        qd: wp.array2d[wp.float64],
+        v: wp.array2d[wp.float64],
         inertia_upper_rows: wp.array[wp.int32],
         inertia_upper_columns: wp.array[wp.int32],
         weighted_masses: wp.array2d[wp.float64],
@@ -273,7 +273,7 @@ def _make_spatial_persistent_chain_kernel(diagonal: bool) -> wp.Kernel:
         velocity_second: wp.array2d[wp.float64],
         gravity_second: wp.array2d[wp.float64],
         inertia: wp.array3d[wp.float64],
-        coriolis_qd: wp.array2d[wp.float64],
+        coriolis_v: wp.array2d[wp.float64],
         gravity_force: wp.array2d[wp.float64],
     ):
         """Traverse one spatial PCS chain per persistent cooperative block.
@@ -286,7 +286,7 @@ def _make_spatial_persistent_chain_kernel(diagonal: bool) -> wp.Kernel:
             active_indices: Active-coordinate index of each strain component.
             active_scales: Scale applied to each active strain component.
             active_dof_ends: Cumulative active coordinate count by segment.
-            qd: Batched generalized velocities.
+            v: Batched generalized velocities.
             inertia_upper_rows: Packed upper-inertia row indices.
             inertia_upper_columns: Packed upper-inertia column indices.
             weighted_masses: Packed diagonal or full spatial inertias.
@@ -301,18 +301,18 @@ def _make_spatial_persistent_chain_kernel(diagonal: bool) -> wp.Kernel:
             velocity_second: Second spatial-velocity workspace.
             gravity_second: Second local-gravity workspace.
             inertia: Batched inertia output.
-            coriolis_qd: Batched convective-force output.
+            coriolis_v: Batched convective-force output.
             gravity_force: Batched generalized-gravity output.
 
         Returns:
             None. Workspaces and outputs are updated in place.
         """
         environment, lane = wp.tid()
-        num_dofs = qd.shape[1]
+        num_dofs = v.shape[1]
         num_segments = active_indices.shape[0]
         num_quadrature = weighted_masses.shape[0] // num_segments
         points_per_segment = adjoint_inverse.shape[0] // (
-            qd.shape[0] * num_segments * SPATIAL_DIM
+            v.shape[0] * num_segments * SPATIAL_DIM
         )
         lane_stride = block_dim
         state_base_row = environment * SPATIAL_DIM
@@ -345,7 +345,7 @@ def _make_spatial_persistent_chain_kernel(diagonal: bool) -> wp.Kernel:
             entry += lane_stride
         column = lane
         while column < num_dofs:
-            coriolis_qd[environment, column] = wp.float64(0.0)
+            coriolis_v[environment, column] = wp.float64(0.0)
             gravity_force[environment, column] = wp.float64(0.0)
             column += lane_stride
         wp.tile_scatter_masked(barrier, 0, int(0), lane == 0)
@@ -611,7 +611,7 @@ def _make_spatial_persistent_chain_kernel(diagonal: bool) -> wp.Kernel:
                                     )
                                 )
                             spatial += 1
-                        coriolis_qd[environment, column] += coriolis_value
+                        coriolis_v[environment, column] += coriolis_value
                         gravity_force[environment, column] += gravity_force_value
                         column += lane_stride
                     wp.tile_scatter_masked(barrier, 0, int(0), lane == 0)
@@ -635,7 +635,7 @@ def launch_spatial_persistent_chain(
     active_indices: wp.array2d[wp.int32],
     active_scales: wp.array2d[wp.float64],
     active_dof_ends: wp.array[wp.int32],
-    qd: wp.array2d[wp.float64],
+    v: wp.array2d[wp.float64],
     inertia_upper_rows: wp.array[wp.int32],
     inertia_upper_columns: wp.array[wp.int32],
     weighted_masses: wp.array2d[wp.float64],
@@ -650,7 +650,7 @@ def launch_spatial_persistent_chain(
     velocity_second: wp.array2d[wp.float64],
     gravity_second: wp.array2d[wp.float64],
     inertia: wp.array3d[wp.float64],
-    coriolis_qd: wp.array2d[wp.float64],
+    coriolis_v: wp.array2d[wp.float64],
     gravity_force: wp.array2d[wp.float64],
 ):
     """Launch one persistent spatial PCS chain block per environment.
@@ -664,7 +664,7 @@ def launch_spatial_persistent_chain(
         active_indices: Active-coordinate index of each spatial strain row.
         active_scales: Length-normalization scale of each strain row.
         active_dof_ends: Cumulative active coordinate count after each segment.
-        qd: FP64 active velocities with shape ``(batch_size, num_dofs)``.
+        v: FP64 active velocities with shape ``(batch_size, num_dofs)``.
         inertia_upper_rows: Packed upper-inertia row indices.
         inertia_upper_columns: Packed upper-inertia column indices.
         weighted_masses: Packed diagonal or full weighted spatial inertias.
@@ -679,7 +679,7 @@ def launch_spatial_persistent_chain(
         velocity_second: Second ping-pong spatial-velocity buffer.
         gravity_second: Second ping-pong local-gravity buffer.
         inertia: Preallocated batched inertia output.
-        coriolis_qd: Preallocated batched convective-force output.
+        coriolis_v: Preallocated batched convective-force output.
         gravity_force: Preallocated batched generalized-gravity output.
 
     Returns:
@@ -695,7 +695,7 @@ def launch_spatial_persistent_chain(
     )
     wp.launch_tiled(
         kernel,
-        dim=qd.shape[0],
+        dim=v.shape[0],
         inputs=[
             adjoint_inverse,
             transported_tangent,
@@ -704,7 +704,7 @@ def launch_spatial_persistent_chain(
             active_indices,
             active_scales,
             active_dof_ends,
-            qd,
+            v,
             inertia_upper_rows,
             inertia_upper_columns,
             weighted_masses,
@@ -721,7 +721,7 @@ def launch_spatial_persistent_chain(
             velocity_second,
             gravity_second,
             inertia,
-            coriolis_qd,
+            coriolis_v,
             gravity_force,
         ],
         block_dim=block_dim,

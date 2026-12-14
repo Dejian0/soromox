@@ -33,7 +33,7 @@ SPATIAL_DIM = 6
 def _joint_strain(
     basis: wp.array2d[wp.float64],
     reference: wp.array2d[wp.float64],
-    coordinates: wp.array2d[wp.float64],
+    q_internal: wp.array2d[wp.float64],
     local_to_global: wp.array2d[wp.int32],
     environment: int,
     segment: int,
@@ -43,9 +43,9 @@ def _joint_strain(
     Args:
         basis: Flattened padded joint bases.
         reference: Reference joint strains for every segment.
-        coordinates: Batched active generalized coordinates.
+        q_internal: Batched internal coordinates.
         local_to_global: Padded local-to-active coordinate map.
-        environment: Environment row in ``coordinates``.
+        environment: Environment row in ``q_internal``.
         segment: Segment whose joint is evaluated.
 
     Returns:
@@ -64,16 +64,16 @@ def _joint_strain(
     for local_column in range(local_to_global.shape[1]):
         global_column = local_to_global[segment, local_column]
         if global_column >= 0:
-            coordinate = coordinates[environment, global_column]
+            q_joint = q_internal[environment, global_column]
             for row in range(SPATIAL_DIM):
-                value[row] += basis[base_row + row, local_column] * coordinate
+                value[row] += basis[base_row + row, local_column] * q_joint
     return value
 
 
 @wp.func
 def _joint_strain_rate(
     basis: wp.array2d[wp.float64],
-    velocities: wp.array2d[wp.float64],
+    v_internal: wp.array2d[wp.float64],
     local_to_global: wp.array2d[wp.int32],
     environment: int,
     segment: int,
@@ -82,9 +82,9 @@ def _joint_strain_rate(
 
     Args:
         basis: Flattened padded joint bases.
-        velocities: Batched active generalized velocities.
+        v_internal: Batched internal velocities.
         local_to_global: Padded local-to-active coordinate map.
-        environment: Environment row in ``velocities``.
+        environment: Environment row in ``v_internal``.
         segment: Segment whose joint is evaluated.
 
     Returns:
@@ -96,9 +96,9 @@ def _joint_strain_rate(
     for local_column in range(local_to_global.shape[1]):
         global_column = local_to_global[segment, local_column]
         if global_column >= 0:
-            velocity = velocities[environment, global_column]
+            v_joint = v_internal[environment, global_column]
             for row in range(SPATIAL_DIM):
-                value[row] += basis[base_row + row, local_column] * velocity
+                value[row] += basis[base_row + row, local_column] * v_joint
     return value
 
 
@@ -138,27 +138,27 @@ class JointTermsData:
     descriptor may have its own structural dimensions and parameter values.
 
     Attributes:
-        q: Batched active generalized coordinates.
-        qd: Batched active generalized velocities.
+        q_internal: Batched internal coordinates.
+        v_internal: Batched internal velocities.
         basis: Flattened padded joint bases.
         reference: Reference joint strains.
         local_to_global: Padded local-to-active coordinate map.
         adjoint: Caller-owned inverse-adjoint output.
         adjoint_dot: Caller-owned inverse-adjoint derivative output.
         tangent_local: Caller-owned local-tangent output.
-        tangent_dot_qd: Caller-owned tangent-derivative action output.
+        tangent_dot_v: Caller-owned tangent-derivative action output.
         joint_velocity: Caller-owned joint-velocity output.
     """
 
-    q: wp.array2d[wp.float64]
-    qd: wp.array2d[wp.float64]
+    q_internal: wp.array2d[wp.float64]
+    v_internal: wp.array2d[wp.float64]
     basis: wp.array2d[wp.float64]
     reference: wp.array2d[wp.float64]
     local_to_global: wp.array2d[wp.int32]
     adjoint: wp.array2d[wp.float64]
     adjoint_dot: wp.array2d[wp.float64]
     tangent_local: wp.array2d[wp.float64]
-    tangent_dot_qd: wp.array2d[wp.float64]
+    tangent_dot_v: wp.array2d[wp.float64]
     joint_velocity: wp.array2d[wp.float64]
 
 
@@ -180,10 +180,15 @@ def joint_terms_at(data: JointTermsData, work_item: int):
     segment = work_item - environment * num_segments
     output_base_row = work_item * SPATIAL_DIM
     xi = _joint_strain(
-        data.basis, data.reference, data.q, data.local_to_global, environment, segment
+        data.basis,
+        data.reference,
+        data.q_internal,
+        data.local_to_global,
+        environment,
+        segment,
     )
     xid = _joint_strain_rate(
-        data.basis, data.qd, data.local_to_global, environment, segment
+        data.basis, data.v_internal, data.local_to_global, environment, segment
     )
     angle_sq = xi[0] * xi[0] + xi[1] * xi[1] + xi[2] * xi[2]
     coefficients = _left_coefficients(angle_sq)
@@ -201,7 +206,7 @@ def joint_terms_at(data: JointTermsData, work_item: int):
         xi, xid, xid, Vec6d(), coefficients, coefficient_derivatives * angle_sq_dot
     )
     for row in range(SPATIAL_DIM):
-        data.tangent_dot_qd[output_base_row + row, 0] = derivative_velocity[row]
+        data.tangent_dot_v[output_base_row + row, 0] = derivative_velocity[row]
         data.joint_velocity[output_base_row + row, 0] = velocity[row]
         for column in range(SPATIAL_DIM):
             adjoint_value = _adjoint_inverse_entry(
@@ -277,15 +282,15 @@ def packed_joint_terms_kernel(
 
 
 def launch_homogeneous_joint_terms(
-    q: wp.array2d[wp.float64],
-    qd: wp.array2d[wp.float64],
+    q_internal: wp.array2d[wp.float64],
+    v_internal: wp.array2d[wp.float64],
     basis: wp.array2d[wp.float64],
     reference: wp.array2d[wp.float64],
     local_to_global: wp.array2d[wp.int32],
     adjoint: wp.array2d[wp.float64],
     adjoint_dot: wp.array2d[wp.float64],
     tangent_local: wp.array2d[wp.float64],
-    tangent_dot_qd: wp.array2d[wp.float64],
+    tangent_dot_v: wp.array2d[wp.float64],
     joint_velocity: wp.array2d[wp.float64],
 ):
     """Launch joint terms for a homogeneous batch.
@@ -307,8 +312,8 @@ def launch_homogeneous_joint_terms(
     columns across a CUDA block.
 
     Args:
-        q: FP64 active coordinates with shape ``(batch_size, num_dofs)``.
-        qd: FP64 active velocities with the same shape as ``q``.
+        q_internal: FP64 internal coordinates with shape ``(batch_size, num_dofs)``.
+        v_internal: FP64 internal velocities with the same shape as ``q_internal``.
         basis: Flattened joint bases with shape
             ``(num_segments * 6, max_dof)``.
         reference: Reference joint strains with shape ``(num_segments, 6)``.
@@ -319,29 +324,29 @@ def launch_homogeneous_joint_terms(
         adjoint_dot: Preallocated output matching ``adjoint``.
         tangent_local: Preallocated output with shape
             ``(batch_size * num_segments * 6, max_dof)``.
-        tangent_dot_qd: Preallocated column output with
+        tangent_dot_v: Preallocated column output with
             ``batch_size * num_segments * 6`` rows.
         joint_velocity: Preallocated column output matching
-            ``tangent_dot_qd``.
+            ``tangent_dot_v``.
 
     Returns:
         None. Outputs are written in place.
     """
 
     data = JointTermsData()
-    data.q = q
-    data.qd = qd
+    data.q_internal = q_internal
+    data.v_internal = v_internal
     data.basis = basis
     data.reference = reference
     data.local_to_global = local_to_global
     data.adjoint = adjoint
     data.adjoint_dot = adjoint_dot
     data.tangent_local = tangent_local
-    data.tangent_dot_qd = tangent_dot_qd
+    data.tangent_dot_v = tangent_dot_v
     data.joint_velocity = joint_velocity
     wp.launch(
         homogeneous_joint_terms_kernel,
-        dim=q.shape[0] * reference.shape[0],
+        dim=q_internal.shape[0] * reference.shape[0],
         inputs=[data],
         block_dim=128,
     )

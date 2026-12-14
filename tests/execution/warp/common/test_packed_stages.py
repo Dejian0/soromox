@@ -107,14 +107,16 @@ def _stage_worlds() -> list[dict]:
                 model, block_dim=1
             )
             count, width, cells = model.num_internal_dofs, op.max_dof, op.num_cells
-            q = jnp.linspace(-0.004, 0.003, count)[None] * (1 + len(worlds) * 0.2)
-            qd = q * -0.7
-            local = _local_dynamics_terms(op, q, qd)
+            q_internal = jnp.linspace(-0.004, 0.003, count)[None] * (
+                1 + len(worlds) * 0.2
+            )
+            v_internal = q_internal * -0.7
+            local = _local_dynamics_terms(op, q_internal, v_internal)
             names = (
                 "joint_adjoint",
                 "joint_adjoint_dot",
                 "joint_tangent",
-                "joint_tangent_dot_qd",
+                "joint_tangent_dot_v",
                 "joint_velocity",
                 "cell_adjoint",
                 "cell_tangent_local",
@@ -128,8 +130,8 @@ def _stage_worlds() -> list[dict]:
                 for name, value, columns in zip(names, local, widths, strict=True)
             }
             values.update(
-                q=q,
-                qd=qd,
+                q_internal=q_internal,
+                v_internal=v_internal,
                 basis=np.asarray(op.joint_basis).reshape(-1, width),
                 reference=op.joint_reference,
                 local_to_global=op.joint_local_to_global,
@@ -147,9 +149,11 @@ def _stage_worlds() -> list[dict]:
                 base_pose=np.array(
                     [[0.1, -0.2, 0.05, np.sqrt(0.9475), 0.02, -0.01, 0.03]]
                 ),
-                velocity=np.concatenate(
-                    [np.full((1, 6), 0.02), np.asarray(qd)], axis=1
-                ),
+                v=np.concatenate(
+                    [np.full((1, 6), 0.02), np.asarray(v_internal)], axis=1
+                )
+                if floating
+                else v_internal,
             )
             shape_type = GVSFloatingPipelineShapes if floating else GVSPipelineShapes
             for name, shape in (
@@ -285,11 +289,6 @@ def _compare(
     for world, count in zip(worlds, counts, strict=True):
         descriptor = data_type()
         inputs = dict(world)
-        if world["floating"] and data_type in (
-            floating_chain.GVSFloatingChainData,
-            packed.GVSMixedChainData,
-        ):
-            inputs["qd"] = world["velocity"]
         if "strain" in data_type.vars and "strain" not in inputs:
             from soromox.execution.warp.gvs.strain_parameterization import GVSStrainData
 
@@ -375,13 +374,13 @@ def test_packed_joint_and_chain_stages(stage_worlds: list[dict]) -> None:
             adjoint=wp.zeros((rows, 6), dtype=wp.float64, device=device),
             adjoint_dot=wp.zeros((rows, 6), dtype=wp.float64, device=device),
             tangent_local=wp.zeros((rows, width), dtype=wp.float64, device=device),
-            tangent_dot_qd=wp.zeros((rows, 1), dtype=wp.float64, device=device),
+            tangent_dot_v=wp.zeros((rows, 1), dtype=wp.float64, device=device),
         )
     outputs = (
         "adjoint",
         "adjoint_dot",
         "tangent_local",
-        "tangent_dot_qd",
+        "tangent_dot_v",
         "joint_velocity",
     )
     _compare(
@@ -402,7 +401,7 @@ def test_packed_joint_and_chain_stages(stage_worlds: list[dict]) -> None:
             outputs,
             tiled=32,
         )
-    outputs = ("inertia", "coriolis_qd", "gravity_force")
+    outputs = ("inertia", "coriolis_v", "gravity_force")
     block = 32 if device.is_cuda else 1
     for floating, module, name, data_type in (
         (False, chain, "persistent_chain", chain.GVSChainData),
@@ -427,7 +426,7 @@ def test_packed_joint_and_chain_stages(stage_worlds: list[dict]) -> None:
     for world in worlds:
         data = packed.GVSMixedChainData()
         for name in packed.GVSMixedChainData.vars:
-            value = world["velocity" if name == "qd" and world["floating"] else name]
+            value = world[name]
             setattr(data, name, wp.zeros_like(value) if name in outputs else value)
         descriptors.append(data)
     wp.launch_tiled(
@@ -606,7 +605,6 @@ def test_packed_floating_composition_stages(stage_worlds: list[dict]) -> None:
             relative_pose=wp.clone(w["poses"]),
             jacobians_internal=w["jacobians"],
             twists_internal=_array(np.full(w["twists"].shape, 0.03), w["device"]),
-            qd=w["velocity"],
             internal_generalized_force=_array(
                 np.full((1, w["dofs"]), 0.04), w["device"]
             ),
@@ -756,7 +754,7 @@ def test_full_chain_inertia_and_tip_updates(stage_worlds: list[dict]) -> None:
             setattr(
                 descriptor,
                 name,
-                world["velocity" if name == "qd" and world["floating"] else name],
+                world[name],
             )
         descriptors.append(descriptor)
         models.append(model)
@@ -766,7 +764,7 @@ def test_full_chain_inertia_and_tip_updates(stage_worlds: list[dict]) -> None:
             list(
                 reversed(
                     packed.make_packed_chain_sweep_work(
-                        [d.qd.shape[1] for d in descriptors], block
+                        [d.v.shape[1] for d in descriptors], block
                     )
                 )
             ),
@@ -777,7 +775,7 @@ def test_full_chain_inertia_and_tip_updates(stage_worlds: list[dict]) -> None:
     ]
 
     projection_work = wp.array(
-        packed.make_packed_chain_projection_work([d.qd.shape[1] for d in descriptors]),
+        packed.make_packed_chain_projection_work([d.v.shape[1] for d in descriptors]),
         dtype=wp.vec3i,
         device=device,
     )
@@ -807,11 +805,10 @@ def test_full_chain_inertia_and_tip_updates(stage_worlds: list[dict]) -> None:
             world["weighted_masses"].assign(
                 np.asarray(updated.weighted_inertias).reshape(-1, 36)
             )
-            q = world["q"].numpy()[0]
-            v = world["qd"].numpy()[0]
+            q = world["q_internal"].numpy()[0]
+            v = world["v"].numpy()[0]
             if world["floating"]:
                 q = np.concatenate((world["base_pose"].numpy()[0], q))
-                v = world["velocity"].numpy()[0]
             references.append(
                 updated.dynamics_terms(jnp.asarray(q), jnp.asarray(v), backend="jax")
             )
@@ -821,7 +818,7 @@ def test_full_chain_inertia_and_tip_updates(stage_worlds: list[dict]) -> None:
             wp.capture_launch(graph)
         for world, reference in zip(worlds, references, strict=True):
             for name, expected in zip(
-                ("inertia", "coriolis_qd", "gravity_force"), reference, strict=True
+                ("inertia", "coriolis_v", "gravity_force"), reference, strict=True
             ):
                 np.testing.assert_allclose(
                     world[name].numpy()[0],
@@ -859,7 +856,7 @@ def test_parallel_packed_projection(stage_worlds, block_dim, homogeneous):
                 np.array([np.diag(row) for row in masses]).reshape(-1, 36), device
             )
     descriptors = []
-    outputs = ("inertia", "coriolis_qd", "gravity_force")
+    outputs = ("inertia", "coriolis_v", "gravity_force")
     for world in worlds:
         world["lanes_per_block"].assign(np.array([block_dim], dtype=np.int32))
         data = packed.GVSMixedChainData()
@@ -867,7 +864,7 @@ def test_parallel_packed_projection(stage_worlds, block_dim, homogeneous):
             setattr(
                 data,
                 name,
-                world["velocity" if name == "qd" and world["floating"] else name],
+                world[name],
             )
         descriptors.append(data)
     data = wp.array(descriptors, dtype=packed.GVSMixedChainData, device=device)
@@ -877,14 +874,14 @@ def test_parallel_packed_projection(stage_worlds, block_dim, homogeneous):
         [int(w["floating"]) for w in worlds], dtype=wp.int32, device=device
     )
     tiles = packed.make_packed_chain_projection_work(
-        [d.qd.shape[1] for d in descriptors]
+        [d.v.shape[1] for d in descriptors]
     )
     projection_work = wp.array(
         [t for t in reversed(tiles) if t[0] in selected], dtype=wp.vec3i, device=device
     )
 
     sweep_tiles = packed.make_packed_chain_sweep_work(
-        [d.qd.shape[1] for d in descriptors], block_dim
+        [d.v.shape[1] for d in descriptors], block_dim
     )
     sweep_work = wp.array(
         [t for t in reversed(sweep_tiles) if t[0] in selected],
