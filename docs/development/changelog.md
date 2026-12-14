@@ -14,9 +14,12 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Added
 
-- Warp can differentiate GVS poses and Jacobians at material points using
-  the same recording as the dynamics evaluation
-  ([PR #274](https://github.com/phi-lab-research/soromox/pull/274)).
+- [`WarpEvaluator`](../api/execution/warp/index.md) runs PlanarPCS, PCS and
+  GVS dynamics and kinematics on Warp arrays. All three support JAX gradients.
+  For GVS, one `wp.Tape` can also record dynamics together with poses and
+  Jacobians at material points
+  ([PR #274](https://github.com/phi-lab-research/soromox/pull/274),
+  [PR #284](https://github.com/phi-lab-research/soromox/pull/284)).
 - GVS supports hollow elliptical links in JAX and Warp. Specify
   `wall_thickness` or `inner_semiaxes`. Solid ellipses also support
   effective shear areas ([PR #283](https://github.com/phi-lab-research/soromox/pull/283)).

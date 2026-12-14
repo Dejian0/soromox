@@ -5,6 +5,7 @@ import math
 import numpy as np
 import warp as wp
 
+from ...common.buffers import material_points
 from ...common.floating_kinematics import (
     _compose_spatial_jacobians_at,
     _compose_spatial_poses_at,
@@ -59,15 +60,7 @@ class DifferentiableGVSKinematics:
         )
         lengths = np.asarray(model.segment_lengths)
         starts = np.concatenate(([0.0], np.cumsum(lengths)))
-        samples = np.asarray(samples, dtype=np.float64)
-        if (
-            samples.ndim != 1
-            or not len(samples)
-            or not np.all(np.isfinite(samples))
-            or np.any(samples < 0)
-            or np.any(samples > starts[-1])
-        ):
-            raise ValueError("Samples must be finite and inside the original rod")
+        samples = material_points(samples, starts[-1])
         segments = np.clip(
             np.searchsorted(starts, samples, side="left") - 1, 0, len(lengths) - 1
         )
@@ -284,6 +277,8 @@ class DifferentiableGVSKinematicsBatch:
     workspace for the backward pass.
     """
 
+    _dense = False
+
     def __init__(self, evaluators):
         """Cache workspace shapes and compact per-stage work maps.
 
@@ -365,8 +360,21 @@ class DifferentiableGVSKinematicsBatch:
                     )
         arena = RecordedArena(self.size, device=self.device)
         frames = []
-        for i, (evaluator, shapes) in enumerate(
-            zip(self.evaluators, self.shapes, strict=True)
+        outputs = ("world_poses", "world_jacobians")
+        dense_fields = ()
+        if self._dense:
+            # Fixed bases write directly to the relative sample buffers.
+            dense_fields = (
+                outputs
+                if self.evaluators[0].floating_base
+                else ("relative_poses", "relative_jacobians")
+            )
+            outputs = ()
+        rows, self._output_views = arena.allocate_rows(
+            self.shapes, dense_fields=dense_fields
+        )
+        for i, (evaluator, shapes, buffers) in enumerate(
+            zip(self.evaluators, self.shapes, rows, strict=True)
         ):
             frame = _KinematicsData()
             (
@@ -376,7 +384,6 @@ class DifferentiableGVSKinematicsBatch:
                 frame.cell_adjoint,
                 lengths,
             ) = placeholders[5 * i : 5 * i + 5]
-            buffers = {name: arena.empty(shape) for name, shape in shapes.items()}
             data = GVSSamplesData()
             data.strain = evaluator.sample_strain
             for name in GVSSamplesData.vars:
@@ -413,9 +420,7 @@ class DifferentiableGVSKinematicsBatch:
                 else data.jacobians
             )
             frames.append(frame)
-        return RecordedLayout(
-            frames, placeholders, arena, ("world_poses", "world_jacobians")
-        )
+        return RecordedLayout(frames, placeholders, arena, outputs)
 
     def evaluate(self, q, histories, *, parameters=None, output_references=False):
         """Record sample poses and Jacobians in the order of the evaluators.
@@ -444,10 +449,19 @@ class DifferentiableGVSKinematicsBatch:
             inputs.extend((qi, *history, lengths))
         if self.layout is None:
             self.layout = self._compile(inputs)
-        descriptors, outputs = self.layout.bind(
-            inputs, output_references=output_references
-        )
+        if self._dense:
+            descriptors, outputs, _ = self.layout.bind_dense(inputs, self._output_views)
+        else:
+            descriptors, outputs = self.layout.bind(
+                inputs, output_references=output_references
+            )
         self.prepare.launch(_PREPARE, descriptors)
         self.jacobian.launch(_COPY_JACOBIAN, descriptors)
         self.samples.launch(_SAMPLES, descriptors)
         return outputs
+
+
+class _DenseKinematicsBatch(DifferentiableGVSKinematicsBatch):
+    """Return batched pose and Jacobian arrays for WarpEvaluator."""
+
+    _dense = True

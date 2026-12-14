@@ -1,0 +1,240 @@
+"""Prepared native forward launches shared by planar and spatial PCS."""
+
+import warp as wp
+
+from ..common.buffers import array, chain_workspace, workspace
+from ..common.floating_kinematics import prepare_floating_kinematics
+from . import (
+    launch_planar_floating_persistent_chain,
+    launch_planar_forward_kinematics,
+    launch_planar_inertial_jacobians,
+    launch_planar_kinematics,
+    launch_planar_local_operators,
+    launch_planar_persistent_chain,
+    launch_spatial_cooperative_inertial_jacobians,
+    launch_spatial_cooperative_kinematics,
+    launch_spatial_floating_persistent_chain,
+    launch_spatial_forward_kinematics,
+    launch_spatial_inertial_jacobians,
+    launch_spatial_kinematics,
+    launch_spatial_local_operators,
+    launch_spatial_persistent_chain,
+)
+from .operands import (
+    PCSFloatingKinematicsOperands,
+    PCSFloatingOperands,
+    PCSFloatingPipelineShapes,
+    PCSKinematicsOperands,
+    PCSKinematicsShapes,
+    PCSOperands,
+    PCSPipelineShapes,
+)
+from .serial_chain import planar_serial_chain, spatial_serial_chain
+
+
+def _constants(op, device):
+    """Copy active strain data and planar tolerances.
+
+    Args:
+        op: PCS dynamics or kinematics operands.
+        device: Target Warp device.
+
+    Returns:
+        Common strain arrays and optional planar tolerances.
+    """
+    strain = (
+        array(op.active_strain_indices, device),
+        array(op.active_strain_scales, device),
+        array(op.reference_strain.reshape(op.num_segments, -1), device),
+    )
+    eps = (array([op.global_eps, op.tangent_eps], device),) if op.is_planar else ()
+    return strain, eps
+
+
+def dynamics(model, batch_size, device):
+    """Prepare the fused serial or cooperative PCS dynamics sweep.
+
+    Args:
+        model: Planar or spatial PCS model.
+        batch_size: Number of configurations.
+        device: Target Warp device.
+
+    Returns:
+        Callable writing inertia, bias and gravity into supplied arrays.
+    """
+    floating = model.floating_base
+    op = (PCSFloatingOperands if floating else PCSOperands).from_model(model)
+    shapes = (
+        PCSFloatingPipelineShapes if floating else PCSPipelineShapes
+    ).from_operands(op, batch_size=batch_size)
+    strain, eps = _constants(op, device)
+    points = array(op.local_points, device)
+    ends = array(op.active_dof_ends, device)
+    masses = op.weighted_inertias
+    physical = (
+        array(masses.reshape(-1, masses.shape[-1]), device),
+        array(op.gravity_world if floating else op.gravity_base, device),
+    )
+    nq, nv = (3, 3) if op.is_planar else (7, 6)
+    if device.is_cpu:
+        kernel = planar_serial_chain if op.is_planar else spatial_serial_chain
+        args = (
+            *strain,
+            points,
+            ends,
+            *physical,
+            eps[0] if eps else None,
+            nv if floating else 0,
+            *chain_workspace(shapes, device, jacobians_only=True),
+        )
+
+        def fused(joint_q, joint_qd, outputs):
+            """Evaluate operators in the chain without storing the quadrature grid.
+
+            Args:
+                joint_q: Full configurations.
+                joint_qd: Generalized velocities.
+                outputs: Inertia, velocity bias and gravity buffers.
+
+            Returns:
+                None. Writes the three supplied buffers.
+            """
+            wp.launch(
+                kernel,
+                batch_size,
+                inputs=[joint_q, joint_qd, *args],
+                outputs=list(outputs),
+            )
+
+        return fused
+
+    if op.is_planar:
+        local = launch_planar_local_operators
+        chain = (
+            launch_planar_floating_persistent_chain
+            if floating
+            else launch_planar_persistent_chain
+        )
+    else:
+        local = launch_spatial_local_operators
+        chain = (
+            launch_spatial_floating_persistent_chain
+            if floating
+            else launch_spatial_persistent_chain
+        )
+    operators = workspace(shapes.operator_outputs(), device)
+    local_args = (*strain, points, *eps, *operators)
+    prefix = (*operators, *strain[:2], ends)
+    suffix = (
+        array(op.inertia_upper_rows, device),
+        array(op.inertia_upper_columns, device),
+        *physical,
+        op.block_dim,
+        *chain_workspace(shapes, device),
+    )
+
+    def launch(joint_q, joint_qd, outputs):
+        """Run local operators followed by the chain sweep.
+
+        Args:
+            joint_q: Full configurations.
+            joint_qd: Generalized velocities.
+            outputs: Three dynamics buffers.
+
+        Returns:
+            None. Writes the supplied buffers.
+        """
+        if floating:
+            local(joint_q[:, nq:], joint_qd[:, nv:], *local_args)
+            chain(*prefix, joint_q[:, :nq], joint_qd, *suffix, *outputs)
+        else:
+            local(joint_q, joint_qd, *local_args)
+            chain(*prefix, joint_qd, *suffix, *outputs)
+
+    return launch
+
+
+def kinematics(model, batch_size, device, count, operation):
+    """Select the reduced or combined PCS sample pipeline.
+
+    Args:
+        model: Planar or spatial PCS model.
+        batch_size: Number of configurations.
+        device: Target Warp device.
+        count: Number of samples per configuration.
+        operation: Requested pose, Jacobian or combined output.
+
+    Returns:
+        Callable writing the requested world quantities.
+    """
+    floating = model.floating_base
+    op = (
+        PCSFloatingKinematicsOperands.from_model(model).relative
+        if floating
+        else PCSKinematicsOperands.from_model(model)
+    )
+    shapes = PCSKinematicsShapes.from_operands(
+        op, batch_size=batch_size, num_samples=count
+    )
+    strain, eps = _constants(op, device)
+    if operation == "pose":
+        sample = (
+            launch_planar_forward_kinematics
+            if op.is_planar
+            else launch_spatial_forward_kinematics
+        )
+        buffers = shapes.pose_workspace()
+    elif operation == "jacobian" and not floating:
+        sample = (
+            launch_planar_inertial_jacobians
+            if op.is_planar
+            else (
+                launch_spatial_cooperative_inertial_jacobians
+                if device.is_cuda
+                else launch_spatial_inertial_jacobians
+            )
+        )
+        buffers = shapes.jacobian_workspace()
+    else:
+        sample = (
+            launch_planar_kinematics
+            if op.is_planar
+            else (
+                launch_spatial_cooperative_kinematics
+                if device.is_cuda
+                else launch_spatial_kinematics
+            )
+        )
+        buffers = shapes.workspace()
+    args = (
+        *strain,
+        array(op.segment_lengths, device),
+        array(op.segment_starts, device),
+        array(op.base_pose, device),
+        *eps,
+        *workspace(buffers, device),
+    )
+
+    def launch(joint_q, s, outputs):
+        """Evaluate the rod relative to its mounting frame.
+
+        Args:
+            joint_q: Internal configurations.
+            s: Sample distances in meters.
+            outputs: Requested sample arrays.
+
+        Returns:
+            None. Writes the supplied arrays.
+        """
+        sample(joint_q, s, *args, *outputs)
+
+    if floating:
+        return prepare_floating_kinematics(
+            launch,
+            shapes,
+            operation,
+            op.is_planar,
+            op.block_dim if device.is_cuda else 1,
+            device,
+        )
+    return launch

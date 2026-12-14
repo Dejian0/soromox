@@ -1,15 +1,36 @@
-"""Warp-native building blocks for accelerated system execution.
+"""Native Warp operations for SoRoMoX simulations.
 
-The family subpackages separate reusable mechanics kernels from Soromox's
-JAX-facing dispatch machinery. The :mod:`.gvs` and :mod:`.pcs` packages expose
-runtime operands, workspace-shape contracts, raw kernels, and direct launch
-functions that external Warp-native integrators can use with preallocated
-buffers. Public kernel symbols are loaded lazily and require the optional
-``warp-lang`` package only when requested.
-
-The :mod:`.sections` module provides differentiable sectional inertia and
-constitutive functions and GVS material projection for native parameter updates.
-
-Loader and JAX transformation modules are implementation details and are not
-part of the stable integration API.
+Use ``WarpEvaluator`` to prepare dynamics and kinematics on Warp arrays.
+The ``pcs`` and ``gvs`` modules also expose kernels, launch functions and
+workspace shapes for custom schedules. Importing these operations requires
+the optional ``warp-lang`` package.
 """
+
+__all__ = ["DynamicsTerms", "Kinematics", "WarpEvaluator"]
+
+
+def __getattr__(name):
+    """Load the native evaluator only when requested.
+
+    Args:
+        name: Public attribute to resolve.
+
+    Returns:
+        The evaluator or one of its output types.
+    """
+    if name not in __all__:
+        raise AttributeError(name)
+    from . import evaluator
+
+    value = getattr(evaluator, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    """Advertise native operations without importing Warp.
+
+    Returns:
+        Sorted module attributes and lazily loaded names.
+    """
+    return sorted(set(globals()).union(__all__))
