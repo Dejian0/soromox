@@ -183,6 +183,8 @@ class _RecordedDynamicsData:
         root_gravity: Six-vector gravity in the world frame for floating bases,
             otherwise the fixed base frame.
         link_mapping: Padded segment-local to global internal-coordinate map.
+        dof_to_segment: Segment of each internal joint or strain coordinate,
+            excluding floating base velocities.
         joint: JointTermsData binding inputs and retained relative joint outputs.
         cell: GVSCellTermsData binding local states and retained relative cell
             outputs.
@@ -212,6 +214,7 @@ class _RecordedDynamicsData:
     points: int
     root_gravity: wp.array[wp.float64]
     link_mapping: wp.array2d[wp.int32]
+    dof_to_segment: wp.array[wp.int32]
     joint: JointTermsData
     cell: GVSCellTermsData
     joint_nodes: _NodeTerms
@@ -377,7 +380,14 @@ def _transport_chain(frame: _RecordedDynamicsData, index: int):
     """
     cells = frame.cell.num_cells[0]
     base_dofs = 6 if frame.floating else 0
-    for segment in range(frame.joint_nodes.mapping.shape[0]):
+    # Nodes upstream of this coordinate have identically zero motion.
+    start = int(0)
+    if index >= base_dofs:
+        start = frame.dof_to_segment[index - base_dofs]
+    for node_index in range(1, start * (cells + 1) + 1):
+        for k in range(6):
+            frame.jac[node_index, k, index] = wp.float64(0.0)
+    for segment in range(start, frame.joint_nodes.mapping.shape[0]):
         node = segment * (cells + 1) + 1
         _transport_node(
             index, node, segment, segment, base_dofs, frame.joint_nodes, frame.jac
@@ -561,26 +571,26 @@ def _project(frame: _RecordedDynamicsData, index: int):
             value += frame.jac[0, k, row] * history[0, k, column]
     else:
         internal = row - offset
-        for segment in range(frame.link_mapping.shape[0]):
-            first = segment * (cells + 1)
-            joint = frame.joint_nodes.mapping[segment, internal]
-            if joint >= 0:
+        segment = frame.dof_to_segment[internal]
+        first = segment * (cells + 1)
+        joint = frame.joint_nodes.mapping[segment, internal]
+        if joint >= 0:
+            for k in range(6):
+                value += (
+                    frame.joint.tangent_local[segment * 6 + k, joint]
+                    * history[first, k, column]
+                )
+        local = frame.cell_nodes.mapping[segment, internal]
+        if local >= 0:
+            for reverse in range(cells):
+                cell = cells - reverse - 1
                 for k in range(6):
                     value += (
-                        frame.joint.tangent_local[segment * 6 + k, joint]
-                        * history[first, k, column]
+                        frame.cell.tangent_local[
+                            (segment * cells + cell) * 6 + k, local
+                        ]
+                        * history[first + 1 + cell, k, column]
                     )
-            local = frame.cell_nodes.mapping[segment, internal]
-            if local >= 0:
-                for reverse in range(cells):
-                    cell = cells - reverse - 1
-                    for k in range(6):
-                        value += (
-                            frame.cell.tangent_local[
-                                (segment * cells + cell) * 6 + k, local
-                            ]
-                            * history[first + 1 + cell, k, column]
-                        )
     # Keep these stores here. Replaying a separate writer during backward
     # can overwrite the primal outputs with the replayed loop accumulator.
     if column < n:

@@ -55,6 +55,16 @@ class DifferentiableGVSDynamics:
         )
         self.velocities = self.internal + (6 if floating else 0)
         self.local = int(operands.max_dof)
+        # A joint or strain coordinate belongs to exactly one segment.
+        self.dof_to_segment = wp.array(
+            np.searchsorted(
+                np.asarray(operands.active_dofs_per_segment),
+                np.arange(self.internal),
+                side="right",
+            ),
+            dtype=wp.int32,
+            device=self.device,
+        )
         self.arrays = {}
         names = {
             "joint_basis": (self.segments * 6, self.local),
@@ -175,6 +185,7 @@ class DifferentiableGVSDynamics:
         data = _RecordedDynamicsData()
         data.q, data.v, data.floating, data.points = q, v, self.floating, self.points
         data.root_gravity, data.link_mapping = self.gravity, a["link_local_to_global"]
+        data.dof_to_segment = self.dof_to_segment
         data.masses = a["weighted_masses"]
         joint = JointTermsData()
         joint.q_internal, joint.v_internal = (
