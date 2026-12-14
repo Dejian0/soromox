@@ -36,6 +36,11 @@ For rods that share a model, set `batch_size` to the number of rows in each
 input array. For different models, use `WarpEvaluator.from_models(models)`
 with one array per rod in model order. Group PCS and GVS models separately.
 
+## Capture a CUDA graph
+
+Before capturing a CUDA graph, run the prepared operation once with the same
+input and output arrays and keep it alive throughout replay.
+
 ## Differentiate an evaluation
 
 Use [JAX transformations](../../../user-guide/differentiation.md) on the
