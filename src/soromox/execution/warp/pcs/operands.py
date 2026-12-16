@@ -755,6 +755,7 @@ def recorded_dynamics_operands(model, device) -> RodOperands | FloatingRodOperan
         "link_basis_rows": rows,
         "link_basis_z1_values": values,
         "link_basis_z2_values": values,
+        "link_constant_strain": np.ones(count, dtype=np.int32),
         "link_reference_z1": strains,
         "link_reference_z2": strains,
         "weighted_inertias": masses,
@@ -801,7 +802,6 @@ def recorded_kinematics_operands(model) -> RodKinematicsOperands:
         basis_order_params=np.zeros_like(active),
         # Both Magnus samples see exactly the same constant strain.
         magnus_points=(0.5, 0.5),
-        constant_strain=True,
         scale_rotational_basis_by_length=model.scale_rotational_basis_by_length,
         global_eps=model.global_eps,
         tangent_eps=model.tangent_eps,

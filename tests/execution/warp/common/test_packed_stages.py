@@ -167,6 +167,7 @@ def _stage_worlds() -> list[dict]:
                 "link_local_to_global",
                 "link_global_to_local",
                 "link_basis_rows",
+                "link_constant_strain",
                 "segment_lengths",
                 "segment_starts",
                 "integration_points",

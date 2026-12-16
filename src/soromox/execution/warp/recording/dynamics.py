@@ -687,6 +687,7 @@ class RecordedDynamics:
             "link_basis_z1_values": (self.segments * self.cells, self.local),
             "link_basis_z2_values": (self.segments * self.cells, self.local),
             "link_basis_rows": None,
+            "link_constant_strain": None,
             "link_reference_z1": (self.segments * self.cells, 6),
             "link_reference_z2": (self.segments * self.cells, 6),
             "segment_lengths": None,
@@ -717,7 +718,6 @@ class RecordedDynamics:
         self.strain = RodStrainData() if strain is None else strain
         self.cell_lanes = 1 if self.device.is_cpu else max(6, self.local)
         self.cell_count = wp.array([self.cells], dtype=wp.int32, device=self.device)
-        self.order_zero = wp.zeros(1, dtype=wp.int32, device=self.device)
 
         nodes, rows = (
             self.segments * (self.cells + 1) + 1,
@@ -818,9 +818,10 @@ class RecordedDynamics:
             ("reference_z2", "link_reference_z2"),
             ("segment_lengths", "segment_lengths"),
             ("cell_widths", "cell_widths"),
+            ("link_constant_strain", "link_constant_strain"),
         ]:
             setattr(cell, field, a[name])
-        cell.num_cells, cell.order_zero = self.cell_count, self.order_zero
+        cell.num_cells = self.cell_count
         cell.adjoint, cell.tangent_local = buffers["ca"], buffers["ct"]
         cell.link_velocity, cell.step_velocity, cell.tangent_velocity_dot = (
             buffers["cv"],

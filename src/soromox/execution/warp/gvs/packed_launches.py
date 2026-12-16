@@ -472,6 +472,7 @@ class PackedGVSLaunches(PackedLaunches):
                     link_local_to_global=local.mapping,
                     link_global_to_local=local.inverse,
                     link_basis_rows=local.rows,
+                    link_constant_strain=local.link_constant_strain,
                     link_reference_z1=local.geometry[0],
                     link_reference_z2=local.geometry[1],
                     segment_lengths=local.geometry[2],
