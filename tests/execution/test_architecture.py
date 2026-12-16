@@ -37,6 +37,25 @@ def test_execution_package_has_a_public_import_path() -> None:
     assert not (PACKAGE_ROOT / "_execution").exists()
 
 
+def test_importing_soromox_leaves_jax_backends_uninitialized() -> None:
+    """Applications can still configure JAX devices after importing SoRoMoX."""
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = str(PACKAGE_ROOT.parent)
+    environment["JAX_PLATFORMS"] = "cpu"
+    environment["JAX_NUM_CPU_DEVICES"] = "1"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import soromox; import jax; jax.config.update('jax_num_cpu_devices', 2)",
+        ],
+        capture_output=True,
+        env=environment,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_importing_soromox_does_not_load_warp() -> None:
     """The optional Warp dependency must remain behind the lazy loader."""
 
