@@ -24,6 +24,9 @@ Describe the delta from the last release, not intermediate development changes.
 
 ### Fixed
 
+- Importing SoRoMoX leaves JAX device configuration to the application. Default
+  quadrature bounds preserve the active precision when scaling an interval.
+
 ### Documentation
 
 ### Contributors
