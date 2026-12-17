@@ -13,7 +13,7 @@ from scipy.special import roots_legendre
 
 
 def gauss_quadrature(
-    N_GQ: int, a: Array = jnp.zeros(()), b: Array = jnp.ones(())
+    N_GQ: int, a: float | Array = 0.0, b: float | Array = 1.0
 ) -> tuple[Array, Array, int]:
     """
     Computes the Legendre-Gauss nodes and weights on the interval [0, 1]
@@ -21,8 +21,8 @@ def gauss_quadrature(
 
     Args:
         N_GQ (int): order of the truncature.
-        a (Array, optional): The lower bound of the interval. Default is 0.0.
-        b (Array, optional): The upper bound of the interval. Default is 1.0.
+        a (float | Array, optional): The lower bound of the interval. Default is 0.0.
+        b (float | Array, optional): The upper bound of the interval. Default is 1.0.
 
     Returns:
         Xs (Array): The Gauss nodes on [a, b].
@@ -41,7 +41,9 @@ def _reference_rule(count: int):
 
 
 @partial(jit, static_argnames=("N_GQ",))
-def _gauss_quadrature_arrays(N_GQ: int, a: Array, b: Array) -> tuple[Array, Array]:
+def _gauss_quadrature_arrays(
+    N_GQ: int, a: float | Array, b: float | Array
+) -> tuple[Array, Array]:
     """Evaluate a Gauss rule using an executable reusable for each order.
 
     Args:
@@ -65,7 +67,7 @@ def _gauss_quadrature_arrays(N_GQ: int, a: Array, b: Array) -> tuple[Array, Arra
 
 
 def scale_gaussian_quadrature(
-    Xs: Array, Ws: Array, a: Array = jnp.zeros(()), b: Array = jnp.ones(())
+    Xs: Array, Ws: Array, a: float | Array = 0.0, b: float | Array = 1.0
 ) -> tuple[Array, Array]:
     """
     Scale the Gauss nodes and weights from [0, 1] to the interval [a, b].
@@ -73,8 +75,8 @@ def scale_gaussian_quadrature(
     Args:
         Xs (Array): The Gauss nodes on [0, 1].
         Ws (Array): The Gauss weights on [0, 1].
-        a (Array): The lower bound of the interval.
-        b (Array): The upper bound of the interval.
+        a (float | Array): The lower bound of the interval.
+        b (float | Array): The upper bound of the interval.
 
     Returns:
         Xs_scaled (Array): The scaled Gauss nodes on [a, b].
@@ -86,7 +88,7 @@ def scale_gaussian_quadrature(
 
 
 def scale_interior_gaussian_quadrature(
-    Xs: Array, Ws: Array, a: Array = jnp.zeros(()), b: Array = jnp.ones(())
+    Xs: Array, Ws: Array, a: float | Array = 0.0, b: float | Array = 1.0
 ) -> tuple[Array, Array]:
     """
     Scale only the non-zero weighted Gauss nodes and weights to ``[a, b]``.
@@ -98,8 +100,8 @@ def scale_interior_gaussian_quadrature(
     Args:
         Xs (Array): Gauss nodes including zero-weight endpoints.
         Ws (Array): Gauss weights including zero-weight endpoints.
-        a (Array): The lower bound of the interval.
-        b (Array): The upper bound of the interval.
+        a (float | Array): The lower bound of the interval.
+        b (float | Array): The upper bound of the interval.
 
     Returns:
         Xs_scaled (Array): Scaled interior Gauss nodes on ``[a, b]``.

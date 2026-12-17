@@ -10,7 +10,6 @@ import jax
 import jax.numpy as jnp
 import optimistix as optx
 from jax import Array
-from slsqp_jax import SLSQP, QPConfig, SLSQPConfig, ToleranceConfig
 
 
 class RoutingSolverOptions(eqx.Module):
@@ -328,6 +327,10 @@ def _forward_solve(problem, initial, options):
         result (tuple[Array, Array]): Coefficient/multiplier state and a two-entry array
             containing independent verification status and iteration count.
     """
+    # slsqp_jax creates array defaults on import. Keep them out of JIT traces.
+    with jax.ensure_compile_time_eval():
+        from slsqp_jax import SLSQP, QPConfig, SLSQPConfig, ToleranceConfig
+
     solver = SLSQP(
         config=SLSQPConfig(
             qp=QPConfig(use_exact_hvp=True),
